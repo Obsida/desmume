@@ -1216,7 +1216,7 @@ COLORREF CheckButtonKey( WORD Key)
 	red =RGB(255,0,0);
 	magenta =RGB(255,0,255);
 	blue = RGB(0,0,255);
-	white = RGB(255,255,255);
+	white = RGB(45,55,48);
 
 	// Check for conflict with reserved windows keys
     if(IsReserved(Key,0))
@@ -1239,7 +1239,7 @@ COLORREF CheckHotKey( WORD Key, int modifiers)
 	red =RGB(255,0,0);
 	magenta =RGB(255,0,255);
 	blue = RGB(0,0,255);
-	white = RGB(255,255,255);
+	white = RGB(45,55,48);
 
 	// Check for conflict with reserved windows keys
     if(IsReserved(Key,modifiers))
@@ -1462,7 +1462,7 @@ static LRESULT CALLBACK InputCustomWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
 		}
 		else
 		{
-			col = RGB( 192,192,192);
+			col = RGB(55,62,58);
 		}
 		icp->crForeGnd = ((~col) & 0x00ffffff);
 		icp->crBackGnd = col;
@@ -1475,7 +1475,7 @@ static LRESULT CALLBACK InputCustomWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
 	case WM_SETFOCUS:
 	{
 		selectedItem = hwnd;
-		col = RGB( 0,255,0);
+		col = RGB(182,204,148);
 		icp->crForeGnd = ((~col) & 0x00ffffff);
 		icp->crBackGnd = col;
 		InvalidateRect(icp->hwnd, NULL, FALSE);
@@ -1505,13 +1505,13 @@ static LRESULT CALLBACK InputCustomWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
 		COLORREF col;
 		if(wParam)
 		{
-			col = RGB( 255,255,255);
+			col = RGB(45,55,48);
 			icp->crForeGnd = ((~col) & 0x00ffffff);
 			icp->crBackGnd = col;
 		}
 		else
 		{
-			col = RGB( 192,192,192);
+			col = RGB(55,62,58);
 			icp->crForeGnd = ((~col) & 0x00ffffff);
 			icp->crBackGnd = col;
 		}
@@ -1605,7 +1605,7 @@ static LRESULT CALLBACK GuitarInputCustomWndProc(HWND hwnd, UINT msg, WPARAM wPa
 		}
 		else
 		{
-			col = RGB( 192,192,192);
+			col = RGB(55,62,58);
 		}
 		icp->crForeGnd = ((~col) & 0x00ffffff);
 		icp->crBackGnd = col;
@@ -1618,7 +1618,7 @@ static LRESULT CALLBACK GuitarInputCustomWndProc(HWND hwnd, UINT msg, WPARAM wPa
 	case WM_SETFOCUS:
 	{
 		selectedItem = hwnd;
-		col = RGB( 0,255,0);
+		col = RGB(182,204,148);
 		icp->crForeGnd = ((~col) & 0x00ffffff);
 		icp->crBackGnd = col;
 		InvalidateRect(icp->hwnd, NULL, FALSE);
@@ -1648,13 +1648,13 @@ static LRESULT CALLBACK GuitarInputCustomWndProc(HWND hwnd, UINT msg, WPARAM wPa
 		COLORREF col;
 		if(wParam)
 		{
-			col = RGB( 255,255,255);
+			col = RGB(45,55,48);
 			icp->crForeGnd = ((~col) & 0x00ffffff);
 			icp->crBackGnd = col;
 		}
 		else
 		{
-			col = RGB( 192,192,192);
+			col = RGB(55,62,58);
 			icp->crForeGnd = ((~col) & 0x00ffffff);
 			icp->crBackGnd = col;
 		}
@@ -1747,7 +1747,7 @@ static LRESULT CALLBACK PaddleInputCustomWndProc(HWND hwnd, UINT msg, WPARAM wPa
 		}
 		else
 		{
-			col = RGB( 192,192,192);
+			col = RGB(55,62,58);
 		}
 		icp->crForeGnd = ((~col) & 0x00ffffff);
 		icp->crBackGnd = col;
@@ -1760,7 +1760,7 @@ static LRESULT CALLBACK PaddleInputCustomWndProc(HWND hwnd, UINT msg, WPARAM wPa
 	case WM_SETFOCUS:
 	{
 		selectedItem = hwnd;
-		col = RGB( 0,255,0);
+		col = RGB(182,204,148);
 		icp->crForeGnd = ((~col) & 0x00ffffff);
 		icp->crBackGnd = col;
 		InvalidateRect(icp->hwnd, NULL, FALSE);
@@ -1790,13 +1790,13 @@ static LRESULT CALLBACK PaddleInputCustomWndProc(HWND hwnd, UINT msg, WPARAM wPa
 		COLORREF col;
 		if(wParam)
 		{
-			col = RGB( 255,255,255);
+			col = RGB(45,55,48);
 			icp->crForeGnd = ((~col) & 0x00ffffff);
 			icp->crBackGnd = col;
 		}
 		else
 		{
-			col = RGB( 192,192,192);
+			col = RGB(55,62,58);
 			icp->crForeGnd = ((~col) & 0x00ffffff);
 			icp->crBackGnd = col;
 		}
@@ -2041,7 +2041,7 @@ static LRESULT CALLBACK HotInputCustomWndProc(HWND hwnd, UINT msg, WPARAM wParam
 		}
 		else
 		{
-			col = RGB( 192,192,192);
+			col = RGB(55,62,58);
 		}
 		icp->crForeGnd = ((~col) & 0x00ffffff);
 		icp->crBackGnd = col;
@@ -2054,7 +2054,7 @@ static LRESULT CALLBACK HotInputCustomWndProc(HWND hwnd, UINT msg, WPARAM wParam
 	case WM_SETFOCUS:
 	{
 		selectedItem = hwnd;
-		col = RGB( 0,255,0);
+		col = RGB(182,204,148);
 		icp->crForeGnd = ((~col) & 0x00ffffff);
 		icp->crBackGnd = col;
 		InvalidateRect(icp->hwnd, NULL, FALSE);
@@ -2084,13 +2084,13 @@ static LRESULT CALLBACK HotInputCustomWndProc(HWND hwnd, UINT msg, WPARAM wParam
 		COLORREF col;
 		if(wParam)
 		{
-			col = RGB( 255,255,255);
+			col = RGB(45,55,48);
 			icp->crForeGnd = ((~col) & 0x00ffffff);
 			icp->crBackGnd = col;
 		}
 		else
 		{
-			col = RGB( 192,192,192);
+			col = RGB(55,62,58);
 			icp->crForeGnd = ((~col) & 0x00ffffff);
 			icp->crBackGnd = col;
 		}

@@ -24,6 +24,7 @@ along with the this software.  If not, see <http://www.gnu.org/licenses/>.
 #include "aviout.h"
 #include "windriver.h"
 #include "winutil.h"
+#include "StudioLayout.h"
 
 
 DDRAW ddraw;
@@ -261,18 +262,6 @@ template<typename T> static void doRotate(u32 *__restrict src, u8 *__restrict ds
 	break;
 	}
 }
-static void DD_FillRect(LPDIRECTDRAWSURFACE7 surf, int left, int top, int right, int bottom, DWORD color)
-{
-	RECT r;
-	SetRect(&r, left, top, right, bottom);
-	DDBLTFX fx;
-	memset(&fx, 0, sizeof(DDBLTFX));
-	fx.dwSize = sizeof(DDBLTFX);
-	//fx.dwFillColor = color;
-	fx.dwFillColor = 0; //color is just for debug
-	surf->Blt(&r, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
-}
-
 static void OGL_DrawTexture(RECT* srcRects, RECT* dstRects)
 {
 	//don't change the original rects
@@ -344,6 +333,57 @@ static void OGL_DrawTexture(RECT* srcRects, RECT* dstRects)
 	}
 	glEnd();
 }
+static void StudioClientRects(HWND hwnd, RECT& client, RECT& main, RECT& sub)
+{
+	GetClientRect(hwnd, &client);
+	main = MainScreenRect;
+	sub = SubScreenRect;
+	ScreenToClient(hwnd, (LPPOINT)&main.left);
+	ScreenToClient(hwnd, (LPPOINT)&main.right);
+	if (!IsRectEmpty(&sub))
+	{
+		ScreenToClient(hwnd, (LPPOINT)&sub.left);
+		ScreenToClient(hwnd, (LPPOINT)&sub.right);
+	}
+}
+
+static void OGL_DrawStudio(const RECT& client, const RECT& main, const RECT& sub)
+{
+	struct GLPainter
+	{
+		void operator()(int left, int top, int right, int bottom, COLORREF color) const
+		{
+			glColor3ub(GetRValue(color), GetGValue(color), GetBValue(color));
+			glBegin(GL_QUADS);
+			glVertex2i(left, top); glVertex2i(right, top);
+			glVertex2i(right, bottom); glVertex2i(left, bottom);
+			glEnd();
+		}
+	} painter;
+	glDisable(GL_TEXTURE_2D);
+	StudioLayout::Draw(painter, client, main, sub, video.layout == 1, !romloaded ? "NO GAME" : ((emu_paused || !execute) ? "PAUSED" : "RUNNING"));
+}
+
+static void DD_DrawStudio(HWND hwnd)
+{
+	HDC dc = GetDC(hwnd);
+	if (!dc) return;
+	RECT client, main, sub;
+	StudioClientRects(hwnd, client, main, sub);
+	struct GdiPainter
+	{
+		HDC dc;
+		void operator()(int left, int top, int right, int bottom, COLORREF color) const
+		{
+			RECT r = { left, top, right, bottom };
+			SetDCBrushColor(dc, color);
+			FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+		}
+	} painter = { dc };
+	StudioLayout::Draw(painter, client, main, sub, video.layout == 1, !romloaded ? "NO GAME" : ((emu_paused || !execute) ? "PAUSED" : "RUNNING"));
+	ReleaseDC(hwnd, dc);
+}
+
 static void OGL_DoDisplay(NDSColorFormat colorFormat, int videoWidth, int videoHeight, bool useSecondaryVideoBuffer, u8 bufferIndex, void* srcFramebuffer, u32* srcHUD)
 {
 	if (!gldisplay.begin(MainWindow->getHWnd())) return;
@@ -364,8 +404,13 @@ static void OGL_DoDisplay(NDSColorFormat colorFormat, int videoWidth, int videoH
 	glLoadIdentity();
 
 	//clear entire area, for cases where the screen is maximized
-	glClearColor(0, 0, 0, 0);
+	glClearColor(22.0f / 255.0f, 25.0f / 255.0f, 28.0f / 255.0f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
+
+	RECT studioClient, studioMain, studioSub;
+	StudioClientRects(hwnd, studioClient, studioMain, studioSub);
+	OGL_DrawStudio(studioClient, studioMain, studioSub);
+	glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 
 	// get dest and src rects
 	RECT dr[] = { MainScreenRect, SubScreenRect, GapRect };
@@ -507,36 +552,7 @@ static void DD_DoDisplay(u32* srcFramebuffer, int videoWidth, int videoHeight)
 		if (osd) osd->swapScreens = isMainGPUFirst;
 	}
 
-	//this code fills in all the undrawn areas
-	//it is probably a waste of time to keep black-filling all this, but we need to do it to be safe.
-	{
-		RECT wr;
-		GetWindowRect(MainWindow->getHWnd(), &wr);
-		RECT r;
-		GetNdsScreenRect(&r);
-		int left = r.left;
-		int top = r.top;
-		int right = r.right;
-		int bottom = r.bottom;
-		//printf("%d %d %d %d / %d %d %d %d\n",fullScreen.left,fullScreen.top,fullScreen.right,fullScreen.bottom,left,top,right,bottom);
-		//printf("%d %d %d %d / %d %d %d %d\n",MainScreenRect.left,MainScreenRect.top,MainScreenRect.right,MainScreenRect.bottom,SubScreenRect.left,SubScreenRect.top,SubScreenRect.right,SubScreenRect.bottom);
-		if (ddraw.OK())
-		{
-			DD_FillRect(ddraw.surface.primary, 0, 0, left, top, RGB(255, 0, 0)); //topleft
-			DD_FillRect(ddraw.surface.primary, left, 0, right, top, RGB(128, 0, 0)); //topcenter
-			DD_FillRect(ddraw.surface.primary, right, 0, wr.right, top, RGB(0, 255, 0)); //topright
-			DD_FillRect(ddraw.surface.primary, 0, top, left, bottom, RGB(0, 128, 0));  //left
-			DD_FillRect(ddraw.surface.primary, right, top, wr.right, bottom, RGB(0, 0, 255)); //right
-			DD_FillRect(ddraw.surface.primary, 0, bottom, left, wr.bottom, RGB(0, 0, 128)); //bottomleft
-			DD_FillRect(ddraw.surface.primary, left, bottom, right, wr.bottom, RGB(255, 0, 255)); //bottomcenter
-			DD_FillRect(ddraw.surface.primary, right, bottom, wr.right, wr.bottom, RGB(0, 255, 255)); //bottomright
-			if (video.layout == 1)
-			{
-				DD_FillRect(ddraw.surface.primary, SubScreenRect.left, wr.top, wr.right, SubScreenRect.top, RGB(0, 0, 0)); //Top gap left when centering the resized screen
-				DD_FillRect(ddraw.surface.primary, SubScreenRect.left, SubScreenRect.bottom, wr.right, wr.bottom, RGB(0, 0, 0)); //Bottom gap left when centering the resized screen
-			}
-		}
-	}
+	if (ddraw.OK()) DD_DrawStudio(MainWindow->getHWnd());
 
 	for (int i = 0; i < 2; i++)
 	{

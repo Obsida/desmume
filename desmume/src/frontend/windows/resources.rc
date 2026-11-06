@@ -1776,6 +1776,9 @@ BEGIN
     END
     POPUP "&Config"
     BEGIN
+        MENUITEM "Studio &Settings...",         IDM_STUDIO_SETTINGS
+        MENUITEM "Studio Screen &Layout",       IDM_STUDIO_LAYOUT
+        MENUITEM SEPARATOR
         POPUP "&Frame Skip"
         BEGIN
             MENUITEM "&Limit framerate",            IDC_FRAMELIMIT

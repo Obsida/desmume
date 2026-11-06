@@ -339,6 +339,8 @@
     <ClCompile Include="inputdx.cpp" />
     <ClCompile Include="luaconsole.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="StudioTheme.cpp" />
+    <ClCompile Include="StudioSettings.cpp" />
     <ClCompile Include="mic-win.cpp" />
     <ClCompile Include="ogl.cpp" />
     <ClCompile Include="ogl_display.cpp" />
@@ -618,6 +620,9 @@
     <ClInclude Include="importSave.h" />
     <ClInclude Include="inputdx.h" />
     <ClInclude Include="main.h" />
+    <ClInclude Include="StudioTheme.h" />
+    <ClInclude Include="StudioSettings.h" />
+    <ClInclude Include="StudioLayout.h" />
     <ClInclude Include="ogl_display.h" />
     <ClInclude Include="OpenArchive.h" />
     <ClInclude Include="pathsettings.h" />

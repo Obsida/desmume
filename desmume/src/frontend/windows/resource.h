@@ -11,6 +11,8 @@
 #define IDC_STEP                        104
 #define IDC_SETPNUM                     105
 #define IDC_SCROLLER                    106
+#define IDM_STUDIO_SETTINGS             41000
+#define IDM_STUDIO_LAYOUT               41001
 #define IDD_SOUNDSETTINGS               106
 #define IDB_FRAMEADVANCE                106
 #define IDC_GO                          107

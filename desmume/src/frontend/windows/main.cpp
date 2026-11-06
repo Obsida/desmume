@@ -20,6 +20,8 @@
 // RGB(246, 246, 251) to RGB(128, 128, 192)
 
 #include "main.h"
+#include "StudioTheme.h"
+#include "StudioSettings.h"
 #include "windriver.h"
 
 #include <algorithm>
@@ -1980,7 +1982,7 @@ int _main()
   video.height = GPU_FRAMEBUFFER_NATIVE_HEIGHT * 2;
 	//video.width = GetPrivateProfileInt("Video", "Width", GPU_FRAMEBUFFER_NATIVE_WIDTH, IniName);
 	//video.height = GetPrivateProfileInt("Video", "Height", GPU_FRAMEBUFFER_NATIVE_HEIGHT * 2, IniName);
-	video.layout_old = video.layout = GetPrivateProfileInt("Video", "LCDsLayout", 0, IniName);
+	video.layout_old = video.layout = GetPrivateProfileInt("Video", "LCDsLayout", 1, IniName);
 	if (video.layout > 2)
 	{
 		video.layout = video.layout_old = 0;
@@ -2000,7 +2002,7 @@ int _main()
 	RefreshMicSettings();
 	
 	autoHideCursor = GetPrivateProfileBool("Display", "Auto-Hide Cursor", false, IniName);
-	GetPrivateProfileString("Display", "Screen Size Ratio", "1.0", scrRatStr, 4, IniName);
+	GetPrivateProfileString("Display", "Screen Size Ratio", "1.3", scrRatStr, 4, IniName);
 	screenSizeRatio = atof(scrRatStr);
 	vCenterResizedScr = GetPrivateProfileBool("Display", "Vertically Center Resized Screen", 1, IniName);
 	video.screengap = GetPrivateProfileInt("Display", "ScreenGap", 0, IniName);
@@ -2613,7 +2615,11 @@ int WINAPI WinMain (HINSTANCE hThisInstance,
 	}
 
 	//--------------------------------
+	INITCOMMONCONTROLSEX studioControls = { sizeof(INITCOMMONCONTROLSEX), ICC_WIN95_CLASSES | ICC_BAR_CLASSES };
+	InitCommonControlsEx(&studioControls);
+	StudioTheme::Install();
 	int ret = _main();
+	StudioTheme::Shutdown();
 	//--------------------------------
 
 	printf("returning from main\n");
@@ -3806,6 +3812,7 @@ LRESULT CALLBACK WindowProcedure (HWND hwnd, UINT message, WPARAM wParam, LPARAM
 	case WM_CREATE:
 		{
 			pausedByMinimize = FALSE;
+			StudioTheme::ApplyMainWindow(hwnd);
 			UpdateScreenRects();
 
 			MainWindowToolbar = new CToolBar(hwnd);
@@ -4766,6 +4773,22 @@ DOKEYDOWN:
 			}
 		
 		
+		case IDM_STUDIO_SETTINGS:
+			StudioSettings::Open(hwnd);
+			return 0;
+		case IDM_STUDIO_LAYOUT:
+			ForceRatio = TRUE;
+			PadToInteger = FALSE;
+			vCenterResizedScr = TRUE;
+			screenSizeRatio = 1.3f;
+			WritePrivateProfileInt("Video", "Window Force Ratio", 1, IniName);
+			WritePrivateProfileInt("Video", "Window Pad To Integer", 0, IniName);
+			WritePrivateProfileInt("Display", "Vertically Center Resized Screen", 1, IniName);
+			WritePrivateProfileString("Display", "Screen Size Ratio", "1.3", IniName);
+			doLCDsLayout(1);
+			UpdateWndRects(hwnd);
+			InvalidateRect(hwnd, NULL, FALSE);
+			return 0;
 		case IDM_CONFIG:
 			RunConfig(CONFIGSCREEN_INPUT);
 			return 0;
