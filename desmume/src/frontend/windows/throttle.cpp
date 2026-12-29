@@ -38,7 +38,7 @@ static u64 tmethod,tfreq,afsfreq;
 static const u64 core_desiredfps = 3920763; //59.8261
 static u64 desiredfps = core_desiredfps;
 static float desiredspf = 65536.0f / core_desiredfps;
-static int desiredFpsScalerIndex = GetPrivateProfileInt("Video","FPS Scaler Index", 5, IniName);
+static int desiredFpsScalerIndex = 5;
 static u64 desiredFpsScalers [] = {
 	1024,
 	512, // 200%
@@ -55,28 +55,34 @@ static u64 desiredFpsScalers [] = {
 	16,
 };
 
-void IncreaseSpeed(void) {
-
-	if(desiredFpsScalerIndex)
-		desiredFpsScalerIndex--;
-	u64 desiredFpsScaler = desiredFpsScalers[desiredFpsScalerIndex];
-	desiredfps = core_desiredfps * desiredFpsScaler / 256;
-	desiredspf = 65536.0f / desiredfps;
-	printf("Throttle fps scaling increased to: %f\n",desiredFpsScaler/256.0);
-	driver->AddLine("Target FPS up to %2.04f",desiredFpsScaler/256.0);
-	WritePrivateProfileInt("Video","FPS Scaler Index", desiredFpsScalerIndex, IniName);
+int StudioSpeedPercent()
+{
+	return (int)(desiredFpsScalers[desiredFpsScalerIndex]*100/256);
 }
 
-void DecreaseSpeed(void) {
+static void ApplySpeed(int index)
+{
+	if (index<0 || index>=_countof(desiredFpsScalers)) index=5;
+	desiredFpsScalerIndex=index;
+	desiredfps=core_desiredfps*desiredFpsScalers[index]/256;
+	desiredspf=65536.0f/desiredfps;
+}
 
-	if(desiredFpsScalerIndex != sizeof(desiredFpsScalers)/sizeof(desiredFpsScalers[0]) - 1)
-		desiredFpsScalerIndex++;
-	u64 desiredFpsScaler = desiredFpsScalers[desiredFpsScalerIndex];
-	desiredfps = core_desiredfps * desiredFpsScaler / 256;
-	desiredspf = 65536.0f / desiredfps;
-	printf("Throttle fps scaling decreased to: %f\n",desiredFpsScaler/256.0);
-	driver->AddLine("Target FPS down to %2.04f",desiredFpsScaler/256.0);
-	WritePrivateProfileInt("Video","FPS Scaler Index", desiredFpsScalerIndex, IniName);
+void SetStudioSpeed(int index)
+{
+	ApplySpeed(index);
+	driver->AddLine("Target speed: %.3gx",desiredFpsScalers[desiredFpsScalerIndex]/256.0);
+	WritePrivateProfileInt("Video","FPS Scaler Index",desiredFpsScalerIndex,IniName);
+}
+
+void IncreaseSpeed(void)
+{
+	if(desiredFpsScalerIndex>0) SetStudioSpeed(desiredFpsScalerIndex-1);
+}
+
+void DecreaseSpeed(void)
+{
+	if(desiredFpsScalerIndex+1<_countof(desiredFpsScalers)) SetStudioSpeed(desiredFpsScalerIndex+1);
 }
 
 static u64 GetCurTime(void)
@@ -95,6 +101,7 @@ static u64 GetCurTime(void)
 
 void InitSpeedThrottle(void)
 {
+	ApplySpeed(GetPrivateProfileInt("Video","FPS Scaler Index", 5, IniName));
 	tmethod=0;
 	if(QueryPerformanceFrequency((LARGE_INTEGER*)&afsfreq))
 		tmethod=1;

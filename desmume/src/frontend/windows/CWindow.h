@@ -189,35 +189,39 @@ public:
 	HWND GetHWnd() { return hWnd; }
 
 	void Show(bool bShow);
+	void SetFullscreenHidden(bool bHide);
 	bool Visible() { return !hidden; }
+	void Refresh();
 
 	void OnSize();
 
 	void AppendButton(int uID, int uBitmapID, DWORD dwState, bool bDropdown);
 	void AppendSeparator();
 
-	void EnableButton(int uID, bool bEnable) {
-		SendMessage(hWnd, TB_ENABLEBUTTON, uID, bEnable ? TRUE:FALSE); }
-	void CheckButton(int uID, bool bCheck) {
-		SendMessage(hWnd, TB_CHECKBUTTON, uID, bCheck ? TRUE:FALSE); }
+	void EnableButton(int uID, bool bEnable);
+	void CheckButton(int uID, bool bCheck);
 
 	void ChangeButtonBitmap(int uID, int uBitmapID);
 	void EnableButtonDropdown(int uID, bool bDropdown);
-	void ChangeButtonID(int uIndex, int uNewID) {
-		SendMessage(hWnd, TB_SETCMDID, uIndex, MAKELPARAM(uNewID, 0)); }
+	void ChangeButtonID(int uIndex, int uNewID);
 
 	int GetHeight();
 
 private:
-	HWND hWnd;
-	// We have to keep the bitmaps here because destroying them
-	// directly after use would also destroy the toolbar.
-	// They'll be destroyed when the CToolBar destructor is called.
-	typedef pair<int, HBITMAP> TBitmapPair;
-	typedef map<int, TBitmapPair> TBitmapList;
-	TBitmapList hBitmaps;
+	static LRESULT CALLBACK StudioToolbarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+	LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+	void Paint(HDC dc);
+	int HitTest(POINT pt) const;
 
+	HWND hWnd;
+	HWND hParent;
+	int height;
+	int hoverItem;
+	int pressedItem;
+	bool openDropdown;
 	bool hidden;
+	bool fullscreenHidden;
+	bool trackingMouse;
 };
 
 

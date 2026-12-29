@@ -1,4 +1,4 @@
-/*
+﻿/*
 	Copyright (C) 2006 Theo Berkau
 	Copyright (C) 2006-2025 DeSmuME team
 
@@ -22,9 +22,13 @@
 #include "main.h"
 #include "StudioTheme.h"
 #include "StudioSettings.h"
+#include "StudioMenu.h"
+#include "StudioLayout.h"
+#include "StudioGamepad.h"
 #include "windriver.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -501,13 +505,6 @@ public:
 	}
 };
 
-LRESULT CALLBACK HUDFontSettingsDlgProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp);
-LRESULT CALLBACK GFX3DSettingsDlgProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp);
-LRESULT CALLBACK SoundSettingsDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-LRESULT CALLBACK EmulationSettingsDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-LRESULT CALLBACK MicrophoneSettingsDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-LRESULT CALLBACK WifiSettingsDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-
 //struct configured_features {
 //	u16 arm9_gdb_port;
 //	u16 arm7_gdb_port;
@@ -606,8 +603,8 @@ void ScaleScreen(float factor, bool user)
 
 	if(windowSize == 0)
 	{
-		int defw = GetPrivateProfileInt("Video", "Window width", GPU_FRAMEBUFFER_NATIVE_WIDTH, IniName);
-		int defh = GetPrivateProfileInt("Video", "Window height", GPU_FRAMEBUFFER_NATIVE_HEIGHT * 2, IniName);
+		int defw = GetPrivateProfileInt("Video", "Window width", min(1280,GetSystemMetrics(SM_CXSCREEN)-80), IniName);
+		int defh = GetPrivateProfileInt("Video", "Window height", min(740,GetSystemMetrics(SM_CYSCREEN)-190), IniName);
 
 		// fix for wrong rotation
 		int w1x = 0; 
@@ -639,7 +636,7 @@ void ScaleScreen(float factor, bool user)
 		// fix for wrong gap
 
 		//correct aspect ratio if that option's been turned on
-		if(ForceRatio)
+		if(ForceRatio && !(video.studioBar && video.layout==1))
 		{
 			if(defh*w1x < h1x*defw)
 				defh = defw*h1x/w1x;
@@ -861,6 +858,214 @@ static u32 currWindowStyle = DWS_NORMAL;
 void SetStyle(u32 dws);
 static u32 GetStyle() { return currWindowStyle; }
 
+static DWORD studioActivity = 0;
+static const UINT_PTR kStudioAnimation=0x5354;
+static DWORD studioFadeStart=0;
+static BYTE studioFadeFrom=0, studioAlpha=0;
+static void FadeStudioHud(HWND hwnd, bool visible)
+{
+	if (!!g_studioFsHudVisible==visible) return;
+	g_studioFsHudVisible=visible;
+	studioFadeFrom=studioAlpha;
+	studioFadeStart=GetTickCount();
+	SetTimer(hwnd,kStudioAnimation,15,NULL);
+}
+static void ClearStudioHud(HWND hwnd)
+{
+	KillTimer(hwnd,kStudioAnimation);
+	studioAlpha=0;
+	g_studioFsHudVisible=FALSE;
+	PresentStudioHud(hwnd,0);
+}
+static POINT studioMouse = {};
+static bool studioDraggingVolume = false;
+bool StudioLayout::BottomBarActive(HWND) { return !(GetStyle() & DWS_FULLSCREEN); }
+
+static void ShowStudioHud(HWND hwnd)
+{
+	if (!video.studioBar || StudioLayout::BottomBarActive(hwnd)) return;
+	GetCursorPos(&studioMouse);
+	studioActivity = GetTickCount();
+	FadeStudioHud(hwnd,true);
+}
+
+// Sample the real cursor, not WM_MOUSEMOVE, which can be synthesized by
+// resizing a window or preventing the screensaver. Also runs when paused.
+static void UpdateStudioHud(HWND hwnd)
+{
+	if (StudioLayout::BottomBarActive(hwnd) || !video.studioBar) return;
+	POINT pt;
+	if (GetCursorPos(&pt) && (pt.x != studioMouse.x || pt.y != studioMouse.y))
+	{
+		studioMouse = pt;
+		if (GetActiveWindow() == hwnd)
+			ShowStudioHud(hwnd);
+	}
+	if (video.studioAutoHide && !studioDraggingVolume && g_studioFsHudVisible && GetTickCount() - studioActivity >= (DWORD)video.studioDelay * 1000)
+	{
+		FadeStudioHud(hwnd,false);
+		g_studioHoverBar = 0;
+	}
+	const int target=g_studioFsHudVisible ? 255 : 0;
+	if (studioAlpha!=target)
+	{
+		const double elapsed=(GetTickCount()-studioFadeStart)/(target?160.0:280.0);
+		const double t=elapsed>=1.0 ? 1.0 : elapsed;
+		studioAlpha=BYTE(studioFadeFrom+(target-studioFadeFrom)*t*t*(3-2*t)+.5);
+		if(studioAlpha==target) KillTimer(hwnd,kStudioAnimation);
+	}
+	PresentStudioHud(hwnd,studioAlpha);
+}
+
+// Capture the slider independently of the DS stylus. Only commit the .ini
+// on release, so a long drag never blocks the input loop on disk I/O.
+static void DragStudioVolume(HWND hwnd,int clientX)
+{
+	RECT client;
+	GetClientRect(hwnd,&client);
+	const bool floating=!StudioLayout::BottomBarActive(hwnd);
+	StudioLayout::BarGeometry bar;
+	StudioLayout::BottomBarGeometry(client,bar,floating);
+	if(IsRectEmpty(&bar.volMeter)) return;
+	int level=StudioLayout::VolumeAt(bar.volMeter,clientX);
+	if(level==sndvolume) return;
+	sndvolume=level;
+	SPU_SetVolume(level);
+	if(floating) PresentStudioHud(hwnd,studioAlpha);
+	else if(!execute || emu_paused) Display();
+}
+static void FinishStudioVolume(HWND hwnd)
+{
+	if(!studioDraggingVolume) return;
+	studioDraggingVolume=false;
+	WritePrivateProfileInt("Sound","Volume",sndvolume,IniName);
+	ShowStudioHud(hwnd);
+	if(GetCapture()==hwnd) ReleaseCapture();
+}
+bool StudioSettings::Checked(UINT command)
+{
+	switch(command)
+	{
+	case IDM_CONSOLE_SHOWHIDE: return gShowConsole;
+	case IDM_STUDIO_SUBLEFT: return video.studioSubLeft!=0;
+	case IDM_STUDIO_SWAP: return video.swap==1;
+	case IDM_STUDIO_DETAILS: return video.studioChromeDetails!=0;
+	case IDM_STUDIO_BOTTOMBAR: return video.studioBar!=0;
+	case IDM_STUDIO_AUTOHIDE: return video.studioAutoHide!=0;
+	case IDM_STUDIO_BLACK: return video.studioBlack!=0;
+	case IDM_SHOWTOOLBAR: return MainWindowToolbar && MainWindowToolbar->Visible();
+	case IDC_VIEW_PADTOINTEGER: return PadToInteger!=FALSE;
+	case IDC_FORCERATIO: return ForceRatio!=FALSE;
+	case IDM_FS_MENU: return (GetStyle()&DWS_FS_MENU)!=0;
+	case IDM_FS_WINDOW: return (GetStyle()&DWS_FS_WINDOW)!=0;
+	case IDM_FS_HIDE_CURSOR: return autoHideCursor;
+	case IDM_ALWAYS_ON_TOP: return (GetStyle()&DWS_ALWAYSONTOP)!=0;
+	case IDM_LOCKDOWN: return (GetStyle()&DWS_LOCKDOWN)!=0;
+	case ID_DISPLAYMETHOD_VSYNC: return (GetStyle()&DWS_VSYNC)!=0;
+	case IDC_BACKGROUNDPAUSE: return lostFocusPause;
+	case IDC_BACKGROUNDINPUT: return allowBackgroundInput;
+	case IDC_FRAMELIMIT: return FrameLimit;
+	case IDC_FRAMESKIP0: return frameskiprate==0;
+	case IDM_AUTODETECTSAVETYPE_INTERNAL: return CommonSettings.autodetectBackupMethod==0;
+	case IDM_AUTODETECTSAVETYPE_FROMDATABASE: return CommonSettings.autodetectBackupMethod==1;
+	case ID_VIEW_DISPLAYFPS: return CommonSettings.hud.FpsDisplay;
+	case ID_VIEW_FRAMECOUNTER: return CommonSettings.hud.FrameCounterDisplay;
+	case ID_VIEW_DISPLAYINPUT: return CommonSettings.hud.ShowInputDisplay;
+	case ID_VIEW_DISPLAYLAG: return CommonSettings.hud.ShowLagFrameCounter;
+	case ID_VIEW_DISPLAYRTC: return CommonSettings.hud.ShowRTC;
+	case ID_VIEW_DISPLAYMICROPHONE: return CommonSettings.hud.ShowMicrophone;
+	case IDM_STUDIO_MUTE: return sndvolume>0;
+	default: return false;
+	}
+}
+
+void ShowStudioMenu(HWND owner, int index, POINT position)
+{
+	StudioMenu::Header(owner,index,position,GetSubMenu(recentromsmenu,0),romloaded && !emu_paused && execute,sndvolume==0);
+}
+
+static UINT StudioPopup(HWND hwnd,HMENU popup,POINT pt)
+{
+	ClientToScreen(hwnd,&pt);
+	const UINT choice=StudioMenu::Track(hwnd,popup,pt);
+	DestroyMenu(popup);
+	ShowStudioHud(hwnd);
+	return choice;
+}
+
+static void GamepadPopup(HWND hwnd)
+{
+	HMENU popup=CreatePopupMenu();
+	wchar_t title[64];
+	const int port=StudioGamepad::Controller();
+	swprintf_s(title,L"XInput  ·  Геймпад %d подключён",port+1);
+	AppendMenuW(popup,MF_GRAYED,0,port>=0?title:L"XInput  ·  Нет геймпада");
+	AppendMenuW(popup,MF_SEPARATOR,0,NULL);
+	const StudioGamepad::Profile profile=StudioGamepad::Mode();
+	AppendMenuW(popup,profile==StudioGamepad::Positions?MF_CHECKED:0,IDM_STUDIO_GAMEPAD_AUTO,L"По позиции DS   ·   A ↔ B, X ↔ Y");
+	AppendMenuW(popup,profile==StudioGamepad::Labels?MF_CHECKED:0,IDM_STUDIO_GAMEPAD_LABELS,L"По надписям   ·   A, B, X, Y");
+	AppendMenuW(popup,profile==StudioGamepad::Manual?MF_CHECKED:0,IDM_STUDIO_GAMEPAD_OFF,L"Только ручные назначения");
+	AppendMenuW(popup,MF_SEPARATOR,0,NULL);
+	AppendMenuW(popup,MF_STRING,IDM_CONFIG,L"Настроить кнопки…");
+	POINT pt;
+	GetCursorPos(&pt); ScreenToClient(hwnd,&pt);
+	const UINT action=StudioPopup(hwnd,popup,pt);
+	if(action) PostMessage(hwnd,WM_COMMAND,action,0);
+}
+
+static void SelectStudioLayout(HWND hwnd,POINT pt)
+{
+	HMENU popup=CreatePopupMenu();
+	const bool horizontal=video.layout==1;
+	AppendMenuW(popup,horizontal && screenSizeRatio!=1.0f?MF_CHECKED:0,IDM_STUDIO_LAYOUT,L"Studio");
+	AppendMenuW(popup,horizontal && screenSizeRatio==1.0f?MF_CHECKED:0,IDM_STUDIO_PAIR,L"Рядом");
+	AppendMenuW(popup,video.layout==0?MF_CHECKED:0,ID_LCDS_VERTICAL,L"Вертикально");
+	AppendMenuW(popup,video.layout==2?MF_CHECKED:0,ID_LCDS_ONE,L"Один экран");
+	AppendMenuW(popup,MF_SEPARATOR,0,NULL);
+	AppendMenuW(popup,video.swap==1?MF_CHECKED:0,video.swap==1?ID_LCDS_NOSWAP:ID_LCDS_SWAP,L"Сенсорный экран первым");
+	AppendMenuW(popup,video.studioChromeDetails?MF_CHECKED:0,IDM_STUDIO_DETAILS,L"Второй экран по центру");
+	const UINT action=StudioPopup(hwnd,popup,pt);
+	if(action) PostMessage(hwnd,WM_COMMAND,action,0);
+}
+
+static void StudioSpeedPopup(HWND hwnd,POINT pt)
+{
+	HMENU popup=CreatePopupMenu();
+	const int indices[]={9,7,6,5,4,3,1,0};
+	const int percent[]={25,50,75,100,125,150,200,400};
+	for (int i=0;i<8;i++)
+	{
+		wchar_t label[32]; swprintf_s(label,L"%.3g×",percent[i]/100.0);
+		AppendMenuW(popup,!FastForward && StudioSpeedPercent()==percent[i]?MF_CHECKED:0,i+1,label);
+	}
+	AppendMenuW(popup,FastForward?MF_CHECKED:0,9,L"Без ограничения");
+	const UINT pick=StudioPopup(hwnd,popup,pt);
+	if(!pick) return;
+	FastForward=pick==9;
+	if(!FastForward)
+	{
+		FrameLimit=true;
+		SetStudioSpeed(indices[pick-1]);
+	}
+}
+
+static void StudioSlotPopup(HWND hwnd,POINT pt)
+{
+	HMENU menu=CreatePopupMenu();
+	for(int i=1;i<=NB_STATES;i++)
+	{
+		const int slot=i%NB_STATES;
+		wchar_t label[100];
+		swprintf_s(label,L"Слот %02d    ·    %ls",i,savestates[slot].exists?L"Загрузить":L"Сохранить");
+		AppendMenuW(menu,slot==lastSaveState?MF_CHECKED:0,i,label);
+	}
+	const int selected=StudioPopup(hwnd,menu,pt);
+	if (!selected) return;
+	const int slot=selected%NB_STATES;
+	if(savestates[slot].exists) HK_StateLoadSlot(slot,true);
+	else HK_StateSaveSlot(slot,true);
+}
+
 static void ToggleFullscreen()
 {
 	u32 style = GetStyle();
@@ -900,7 +1105,7 @@ void RestoreWindow(HWND hwnd)
 		rc.right = rc.left + GetPrivateProfileInt("Video", "Window width", GPU_FRAMEBUFFER_NATIVE_WIDTH, IniName);
 		rc.bottom = rc.top + GetPrivateProfileInt("Video", "Window height", GPU_FRAMEBUFFER_NATIVE_HEIGHT * 2, IniName);
 
-		AdjustWindowRect(&rc, GetWindowLong(hwnd, GWL_STYLE), true);
+		AdjustWindowRect(&rc, GetWindowLong(hwnd, GWL_STYLE), GetMenu(hwnd)!=NULL);
 		SetWindowPos(hwnd, 0, WndX, WndY, rc.right - rc.left, rc.bottom - rc.top, SWP_NOOWNERZORDER | SWP_NOZORDER);
 	}
 	else
@@ -1191,6 +1396,7 @@ void CheckMessages()
 {
 	MSG msg;
 	HWND hwnd = MainWindow->getHWnd();
+	UpdateStudioHud(hwnd);
 
 	while( PeekMessage( &msg, 0, 0, 0, PM_NOREMOVE ) )
 	{
@@ -1635,6 +1841,7 @@ int MenuInit()
 	MENUITEMINFO mm = {0};
 
 	mainMenu = LoadMenu(hAppInst, MAKEINTRESOURCE(MENU_PRINCIPAL)); //Load Menu, and store handle
+	StudioSettings::LocalizeMenu(mainMenu);
 	if (!MainWindow->setMenu(mainMenu)) return 0;
 
 	InitRecentRoms();
@@ -1940,7 +2147,7 @@ int _main()
 	msgbox = &msgBoxWnd;
 
 	char text[80] = {0};
-	char scrRatStr[4] = "1.0";
+	char scrRatStr[24] = "1.0";
 
 	path.ReadPathSettings();
 
@@ -1988,6 +2195,17 @@ int _main()
 		video.layout = video.layout_old = 0;
 	}
 	video.swap = GetPrivateProfileInt("Video", "LCDsSwap", 0, IniName);
+	video.studioBar = GetPrivateProfileBool("Video", "StudioBottomBar", true, IniName);
+	video.studioAutoHide = GetPrivateProfileBool("Video","StudioAutoHide",true,IniName);
+	video.studioGap = StudioLayout::Min(50,StudioLayout::Max(0,GetPrivateProfileInt("Video","StudioGap",22,IniName)));
+	video.studioDelay = GetPrivateProfileInt("Video","StudioHideSeconds",3,IniName);
+	if(video.studioDelay<1 || video.studioDelay>10) video.studioDelay=3;
+	video.studioBlack = GetPrivateProfileBool("Video","StudioBlack",false,IniName);
+	video.studioSubLeft = GetPrivateProfileBool("Video", "StudioSubLeft", false, IniName);
+	video.studioTheme = GetPrivateProfileInt("Video", "StudioTheme", 0, IniName);
+	video.studioTheme = StudioLayout::ValidTheme(video.studioTheme);
+	video.studioChromeDetails = GetPrivateProfileBool("Video", "StudioChromeDetails", false, IniName);
+	StudioTheme::SetTheme(video.studioTheme);
 	
 	CommonSettings.hud.FpsDisplay = GetPrivateProfileBool("Display","Display Fps", false, IniName);
 	CommonSettings.hud.FrameCounterDisplay = GetPrivateProfileBool("Display","FrameCounter", false, IniName);
@@ -2002,7 +2220,7 @@ int _main()
 	RefreshMicSettings();
 	
 	autoHideCursor = GetPrivateProfileBool("Display", "Auto-Hide Cursor", false, IniName);
-	GetPrivateProfileString("Display", "Screen Size Ratio", "1.3", scrRatStr, 4, IniName);
+	GetPrivateProfileString("Display", "Screen Size Ratio", "1.3", scrRatStr, sizeof(scrRatStr), IniName);
 	screenSizeRatio = atof(scrRatStr);
 	vCenterResizedScr = GetPrivateProfileBool("Display", "Vertically Center Resized Screen", 1, IniName);
 	video.screengap = GetPrivateProfileInt("Display", "ScreenGap", 0, IniName);
@@ -2501,7 +2719,7 @@ int _main()
 
 	MainWindow->Show(SW_NORMAL);
 
-	if(cmdline.windowed_fullscreen)
+	if(cmdline.windowed_fullscreen || GetPrivateProfileBool("Video","StudioStartFullscreen",false,IniName))
 		ToggleFullscreen();
 
 	//DEBUG TEST HACK
@@ -3058,6 +3276,7 @@ static BOOL OpenCore(const char* filename)
 		MainWindowToolbar->EnableButton(IDM_CLOSEROM, true);
 		MainWindowToolbar->EnableButton(IDM_RESET, true);
 		MainWindowToolbar->ChangeButtonBitmap(IDM_PAUSE, IDB_PAUSE);
+		MainWindowToolbar->Refresh();
 
 		// Warn the user if the battery save won't be written to an actual file on disk.
 		char batteryPath[MAX_PATH] = {0};
@@ -3170,6 +3389,7 @@ void CloseRom()
 	MainWindowToolbar->EnableButton(IDM_CLOSEROM, false);
 	MainWindowToolbar->EnableButton(IDM_RESET, false);
 	MainWindowToolbar->ChangeButtonBitmap(IDM_PAUSE, IDB_PLAY);
+	MainWindowToolbar->Refresh();
 }
 
 int GetInitialModifiers(int key) // async version for input thread
@@ -3434,60 +3654,6 @@ void ScreenshotToClipboard(bool extraInfo)
 //-----------------------------------------------------------------------------
 //   Config dialogs
 //-----------------------------------------------------------------------------
-
-enum CONFIGSCREEN
-{
-	CONFIGSCREEN_INPUT,
-	CONFIGSCREEN_HOTKEY,
-	CONFIGSCREEN_FIRMWARE,
-	CONFIGSCREEN_WIFI,
-	CONFIGSCREEN_SOUND,
-	CONFIGSCREEN_EMULATION,
-	CONFIGSCREEN_MICROPHONE,
-	CONFIGSCREEN_PATHSETTINGS
-};
-
-void RunConfig(CONFIGSCREEN which) 
-{
-	HWND hwnd = MainWindow->getHWnd();
-	bool tpaused=false;
-	if (execute) 
-	{
-		tpaused=true;
-		NDS_Pause();
-	}
-
-	switch(which)
-	{
-	case CONFIGSCREEN_INPUT:
-		RunInputConfig();
-		break;
-	case CONFIGSCREEN_HOTKEY:
-		RunHotkeyConfig();
-		break;
-	case CONFIGSCREEN_FIRMWARE:
-		DialogBoxW(hAppInst,MAKEINTRESOURCEW(IDD_FIRMSETTINGS), hwnd, (DLGPROC) FirmConfig_Proc);
-		break;
-	case CONFIGSCREEN_SOUND:
-		DialogBoxW(hAppInst, MAKEINTRESOURCEW(IDD_SOUNDSETTINGS), hwnd, (DLGPROC)SoundSettingsDlgProc);
-		break;
-	case CONFIGSCREEN_EMULATION:
-		DialogBoxW(hAppInst, MAKEINTRESOURCEW(IDD_EMULATIONSETTINGS), hwnd, (DLGPROC)EmulationSettingsDlgProc);
-		break; 
-	case CONFIGSCREEN_MICROPHONE:
-		DialogBoxW(hAppInst, MAKEINTRESOURCEW(IDD_MICROPHONE), hwnd, (DLGPROC)MicrophoneSettingsDlgProc);
-		break;
-	case CONFIGSCREEN_PATHSETTINGS:
-		DialogBoxW(hAppInst, MAKEINTRESOURCEW(IDD_PATHSETTINGS), hwnd, (DLGPROC)PathSettingsDlgProc);
-		break;
-	case CONFIGSCREEN_WIFI:
-		DialogBoxW(hAppInst,MAKEINTRESOURCEW(IDD_WIFISETTINGS), hwnd, (DLGPROC) WifiSettingsDlgProc);
-		break;
-	}
-
-	if (tpaused)
-		NDS_UnPause();
-}
 
 void SetWindowMagnificationFilter(HWND hwnd, int filterID, bool user)
 {
@@ -3895,6 +4061,7 @@ LRESULT CALLBACK WindowProcedure (HWND hwnd, UINT message, WPARAM wParam, LPARAM
 			}
 			else
 				NDS_UnPause();
+			ClearStudioHud(hwnd);
 			delete MainWindowToolbar;
 			KillTimer(hwnd, autoHideCursorTimer);
 			if(HudEditorMode)
@@ -3903,12 +4070,14 @@ LRESULT CALLBACK WindowProcedure (HWND hwnd, UINT message, WPARAM wParam, LPARAM
 		}
 	case WM_TIMER:
 	{
+		if (wParam==kStudioAnimation) { UpdateStudioHud(hwnd); return 0; }
 		if (autoHideCursorTimer == wParam)
 		{
 			if(autoHideCursor && !mouseLeftClientArea)
 				if ((IsZoomed(hwnd) && (GetStyle()&DWS_FULLSCREEN)) || fsWindow)
 					while (ShowCursor(FALSE) >= 0);
 		}
+
 		return 0;
 	}
 	case WM_MOVING:
@@ -4068,6 +4237,12 @@ LRESULT CALLBACK WindowProcedure (HWND hwnd, UINT message, WPARAM wParam, LPARAM
 		break;
 
 	case WM_KEYDOWN:
+		if ((wParam == VK_F11 && !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000)) ||
+			(wParam == VK_ESCAPE && (GetStyle() & DWS_FULLSCREEN)))
+		{
+			if (!(lParam & 0x40000000)) { FinishStudioVolume(hwnd); ToggleFullscreen(); }
+			return 0;
+		}
 		//MainWindowToolbar->Show(false);
 		input_acquire();
 		if ((emu_paused || !execute || !romloaded) && (HudEditorMode || CommonSettings.hud.ShowInputDisplay || CommonSettings.hud.ShowGraphicalInputDisplay))
@@ -4078,6 +4253,8 @@ LRESULT CALLBACK WindowProcedure (HWND hwnd, UINT message, WPARAM wParam, LPARAM
 			break;
 	
 	case WM_CUSTKEYDOWN:
+			// The keyboard already handled the built-in fullscreen shortcut.
+			if (wParam == VK_F11 && !GetModifiers(wParam)) return 0;
 			//since the user has used a gamepad,
 			//send some fake input to keep the screensaver from running
 			PreventScreensaver();
@@ -4202,13 +4379,23 @@ DOKEYDOWN:
 			break;
 		}
 		return 0;
+	case WM_ERASEBKGND:
+		return 1;
+	case WM_PRINTCLIENT:
+		PaintStudioShellGdi(hwnd, (HDC)wParam);
+		return 0;
 	case WM_PAINT:
 		{
 			HDC				hdc;
 			PAINTSTRUCT		ps;
 
 			hdc = BeginPaint(hwnd, &ps);
+			InvalidateStudioShell();
 
+			if(!romloaded || displayMethod != DISPMETHOD_OPENGL)
+			{
+				PaintStudioShellGdi(hwnd, hdc);
+			}
 			if(!romloaded)
 			{
 				Display();
@@ -4331,6 +4518,16 @@ DOKEYDOWN:
 	case WM_MOUSEMOVE:
 	case WM_LBUTTONDOWN:
 	case WM_LBUTTONDBLCLK:
+		{
+		if (studioDraggingVolume)
+		{
+			POINT pt={GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+			if (message==WM_POINTERUPDATE || message==WM_POINTERDOWN) ScreenToClient(hwnd,&pt);
+			DragStudioVolume(hwnd,pt.x);
+			if(message==WM_MOUSEMOVE && !(wParam&MK_LBUTTON) && !(GetAsyncKeyState(VK_LBUTTON)&0x8000))
+				FinishStudioVolume(hwnd);
+			return 0;
+		}
 		if (mouseLeftClientArea)
 		{
 			TrackMouseEvent(&tme);
@@ -4338,6 +4535,14 @@ DOKEYDOWN:
 		}
 		while (ShowCursor(TRUE) <= 0);
 		autoHideCursorTimer = SetTimer(hwnd, 1, 10000, NULL);
+
+		RECT barClient;
+		GetClientRect(hwnd, &barClient);
+		if (MainWindowToolbar)
+			barClient.top = min(barClient.bottom, barClient.top + MainWindowToolbar->GetHeight());
+		const bool barFloating = !StudioLayout::BottomBarActive(hwnd);
+		if (barFloating && message == WM_MOUSEMOVE) UpdateStudioHud(hwnd);
+		const bool barActive = video.studioBar && (!barFloating || g_studioFsHudVisible);
 
 		if (((message==WM_POINTERDOWN || message== WM_POINTERUPDATE)
 			&& ((wParam & (POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_FIRSTBUTTON))))
@@ -4356,7 +4561,107 @@ DOKEYDOWN:
 				x = point.x;
 				y = point.y;
 			}
+			// Client-space point before NDS unscaling: used to hit-test the shell chrome.
+			POINT chromePt;
+			if (message == WM_POINTERDOWN || message == WM_POINTERUPDATE)
+			{
+				chromePt.x = x; chromePt.y = y; // already converted above
+			}
+			else
+			{
+				chromePt.x = (s16)LOWORD(lParam);
+				chromePt.y = (s16)HIWORD(lParam);
+			}
+
 			UnscaleScreenCoords(x,y);
+
+			// Studio bottom bar transport: pause, reset, speed, volume, screen side, fullscreen.
+			// Press-only: the drag/move events share this branch and must not re-trigger actions.
+			const bool chromePress = (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_POINTERDOWN);
+			if (chromePress && !romloaded)
+			{
+				RECT open=StudioLayout::EmptyAction(barClient,false);
+				RECT demo=StudioLayout::EmptyAction(barClient,true);
+				if(PtInRect(&open,chromePt) || PtInRect(&demo,chromePt))
+				{
+					ReleaseCapture();
+					PostMessage(hwnd,WM_COMMAND,PtInRect(&open,chromePt)?IDM_OPEN:IDM_STUDIO_DEMO,0);
+					return 0;
+				}
+			}
+			if (chromePress && barActive)
+			{
+				int volume = 0;
+				const StudioLayout::BarHit hit = StudioLayout::HitTestBottomBar(barClient, chromePt, &volume, barFloating);
+				if (hit != StudioLayout::BarHitNone && (romloaded || barFloating || hit==StudioLayout::BarHitKeys))
+				{
+					if (hit == StudioLayout::BarHitVolume)
+					{
+						studioDraggingVolume = true;
+						g_studioHoverBar = StudioLayout::BarHitVolume;
+						DragStudioVolume(hwnd,chromePt.x);
+						return 0;
+					}
+					ReleaseCapture();
+					switch (hit)
+					{
+					case StudioLayout::BarHitPlay:
+						if (romloaded) SendMessage(hwnd, WM_COMMAND, MAKEWPARAM(IDM_PAUSE, 0), 0);
+						break;
+					case StudioLayout::BarHitStep:
+						SendMessage(hwnd, WM_COMMAND, IDM_STUDIO_STEP, 0);
+						break;
+					case StudioLayout::BarHitReset:
+						if (romloaded) ResetGame();
+						break;
+					case StudioLayout::BarHitSpeed:
+						StudioSpeedPopup(hwnd,chromePt);
+						break;
+					case StudioLayout::BarHitMute:
+						SendMessage(hwnd, WM_COMMAND, IDM_STUDIO_MUTE, 0);
+						break;
+					case StudioLayout::BarHitSwap:
+						PostMessage(hwnd,WM_COMMAND,video.layout==1?IDM_STUDIO_SUBLEFT:(video.swap==1?ID_LCDS_NOSWAP:ID_LCDS_SWAP),0);
+						break;
+					case StudioLayout::BarHitLayout: SelectStudioLayout(hwnd,chromePt); break;
+					case StudioLayout::BarHitKeys: PostMessage(hwnd,WM_COMMAND,IDM_STUDIO_HOTKEYS,0); break;
+					case StudioLayout::BarHitSettings: PostMessage(hwnd,WM_COMMAND,IDM_STUDIO_SETTINGS,0); break;
+					case StudioLayout::BarHitFullscreen:
+						ToggleFullscreen();
+						break;
+					}
+					if (barFloating && g_studioFsHudVisible)
+						ShowStudioHud(hwnd);
+					Display();
+					return 0;
+				}
+			}
+
+			// Quick-save slots drawn around the secondary screen: click to save or restore, Shift+click to overwrite.
+			// Same press-only gating as the bottom bar; a drag must not re-write save slots.
+			if (!romloaded) { ReleaseCapture(); return 0; }
+			if (chromePress && !barFloating && video.studioBar && video.layout == 1)
+			{
+				POINT slotPt = chromePt;
+				RECT slotMain = MainScreenRect, slotSub = SubScreenRect;
+				ScreenToClient(hwnd, (LPPOINT)&slotMain.left); ScreenToClient(hwnd, (LPPOINT)&slotMain.right);
+				if (!IsRectEmpty(&slotSub))
+				{
+					ScreenToClient(hwnd, (LPPOINT)&slotSub.left); ScreenToClient(hwnd, (LPPOINT)&slotSub.right);
+				}
+				const int slotIndex = StudioLayout::HitTestSlots(barClient, slotMain, slotSub, slotPt, true, video.studioChromeDetails != 0);
+				if (slotIndex >= 0)
+				{
+					ReleaseCapture();
+					const bool overwrite = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+					if(slotIndex==3) StudioSlotPopup(hwnd,chromePt);
+					else if (savestates[slotIndex+1].exists && !overwrite)
+						HK_StateLoadSlot(slotIndex+1,true);
+					else HK_StateSaveSlot(slotIndex+1,true);
+					Display();
+					return 0;
+				}
+			}
 
 			if(HudEditorMode)
 			{
@@ -4369,7 +4674,28 @@ DOKEYDOWN:
 				if ((video.layout == 2) && ((video.swap == 0) || (video.swap == 2 && isMainGPUFirst) || (video.swap == 3 && !isMainGPUFirst))) return 0;
 				
 				bool untouch = false;
-				ToDSScreenRelativeCoords(x,y,1);
+				if (video.layout == 1)
+				{
+					const bool topOnTop = (video.swap == 0) || (video.swap == 2 && isMainGPUFirst) || (video.swap == 3 && !isMainGPUFirst);
+					const RECT& touchRect = topOnTop ? SubScreenRect : MainScreenRect;
+					const int tw = touchRect.right - touchRect.left;
+					const int th = touchRect.bottom - touchRect.top;
+					if (tw > 0 && th > 0)
+					{
+						POINT scrPt = chromePt;
+						ClientToScreen(hwnd, &scrPt);
+						x = (s32)std::floor((float)(scrPt.x - touchRect.left) * 256.0f / (float)tw);
+						y = (s32)std::floor((float)(scrPt.y - touchRect.top) * 192.0f / (float)th);
+					}
+					else
+					{
+						x = 0; y = 0; untouch = true;
+					}
+				}
+				else
+				{
+					ToDSScreenRelativeCoords(x,y,1);
+				}
 				if(x<0) 
 				{
 					x = 0; 
@@ -4413,8 +4739,9 @@ DOKEYDOWN:
 			}
 		}
 		else if (message == WM_POINTERUPDATE
-			&& !(wParam & POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_FIRSTBUTTON))
+			&& !(wParam & (POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_FIRSTBUTTON)))
 		{
+			studioDraggingVolume = false;
 			ReleaseCapture();
 			HudClickRelease(&Hud);
 		}
@@ -4428,7 +4755,42 @@ DOKEYDOWN:
 			}
 		}
 		userTouchesScreen = false;
+		if (message == WM_MOUSEMOVE)
+		{
+			POINT hoverPt = { (s16)LOWORD(lParam), (s16)HIWORD(lParam) };
+			const bool nowActive = video.studioBar && (!barFloating || g_studioFsHudVisible);
+			int newHoverBar = 0;
+			int newHoverSlot = -1;
+			if (nowActive)
+				newHoverBar = (int)StudioLayout::HitTestBottomBar(barClient, hoverPt, 0, barFloating);
+			if(!romloaded)
+			{
+				RECT open=StudioLayout::EmptyAction(barClient,false),demo=StudioLayout::EmptyAction(barClient,true);
+				if(PtInRect(&open,hoverPt)) newHoverBar=StudioLayout::BarHitOpen;
+				else if(PtInRect(&demo,hoverPt)) newHoverBar=StudioLayout::BarHitDemo;
+				else if(!barFloating && newHoverBar!=StudioLayout::BarHitKeys) newHoverBar=0;
+			}
+			if (romloaded && !barFloating && video.studioBar && newHoverBar == 0 && video.layout == 1)
+			{
+				RECT slotMain = MainScreenRect, slotSub = SubScreenRect;
+				ScreenToClient(hwnd, (LPPOINT)&slotMain.left);
+				ScreenToClient(hwnd, (LPPOINT)&slotMain.right);
+				if (!IsRectEmpty(&slotSub))
+				{
+					ScreenToClient(hwnd, (LPPOINT)&slotSub.left);
+					ScreenToClient(hwnd, (LPPOINT)&slotSub.right);
+				}
+				newHoverSlot = StudioLayout::HitTestSlots(barClient, slotMain, slotSub, hoverPt, true, video.studioChromeDetails != 0);
+			}
+			if (newHoverBar != g_studioHoverBar || newHoverSlot != g_studioHoverSlot)
+			{
+				g_studioHoverBar = newHoverBar;
+				g_studioHoverSlot = newHoverSlot;
+				Display();
+			}
+		}
 		return 0;
+		}
 
 	#ifndef WM_POINTERUP
 		#define WM_POINTERUP   0x0247
@@ -4436,7 +4798,14 @@ DOKEYDOWN:
 	case WM_POINTERUP:
 
 	case WM_LBUTTONUP:
-
+		if(studioDraggingVolume)
+		{
+			POINT pt={GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+			if(message==WM_POINTERUP) ScreenToClient(hwnd,&pt);
+			DragStudioVolume(hwnd,pt.x);
+			FinishStudioVolume(hwnd);
+			return 0;
+		}
 		ReleaseCapture();
 		HudClickRelease(&Hud);
 		if (!StylusAutoHoldPressed)
@@ -4451,8 +4820,37 @@ DOKEYDOWN:
 		userTouchesScreen = false;
 		return 0;
 
+	case WM_CAPTURECHANGED:
+		FinishStudioVolume(hwnd);
+		return 0;
+
+	case WM_SETCURSOR:
+		if (LOWORD(lParam) == HTCLIENT && (g_studioHoverBar != 0 || g_studioHoverSlot >= 0))
+		{
+			SetCursor(LoadCursor(NULL, IDC_HAND));
+			return TRUE;
+		}
+		if(romloaded && LOWORD(lParam)==HTCLIENT)
+		{
+			POINT pt;
+			GetCursorPos(&pt);
+			const RECT& touch=video.swap==1 || video.layout==2 ? MainScreenRect:SubScreenRect;
+			if(PtInRect(&touch,pt))
+			{
+				SetCursor(GetPrivateProfileBool("Controls","StudioStylus",true,IniName)?LoadCursor(NULL,IDC_CROSS):NULL);
+				return TRUE;
+			}
+		}
+		break;
+
 	case WM_MOUSELEAVE:
 		mouseLeftClientArea = true;
+		if (g_studioHoverBar != 0 || g_studioHoverSlot != -1)
+		{
+			g_studioHoverBar = 0;
+			g_studioHoverSlot = -1;
+			Display();
+		}
 		return 0;
 #if 0
 	case WM_INITMENU: {
@@ -4468,7 +4866,7 @@ DOKEYDOWN:
 	case WM_COMMAND:
 		if(HIWORD(wParam) == 0 || HIWORD(wParam) == 1)
 		{
-			//wParam &= 0xFFFF;
+			if(StudioSettings::HandleCommand(hwnd,LOWORD(wParam))) return 0;
 
 			// A menu item from the recent files menu was clicked.
 			if(wParam >= recentRoms_baseid && wParam <= recentRoms_baseid + MAX_RECENT_ROMS - 1)
@@ -4773,57 +5171,134 @@ DOKEYDOWN:
 			}
 		
 		
-		case IDM_STUDIO_SETTINGS:
-			StudioSettings::Open(hwnd);
+		case IDM_STUDIO_STEP:
+			if(romloaded)
+			{
+				if(!emu_paused) Pause();
+				execute=TRUE; frameAdvance=true; NDS_OmitFrameSkip();
+			}
 			return 0;
+		case IDM_STUDIO_MUTE:
+		case IDM_STUDIO_VOLUME:
+		{
+			static int restore=75;
+			if(sndvolume>0) restore=sndvolume;
+			sndvolume=wParam==IDM_STUDIO_MUTE ? (sndvolume?0:restore) : StudioLayout::Min(100,StudioLayout::Max(0,(int)lParam));
+			SPU_SetVolume(sndvolume);
+			WritePrivateProfileInt("Sound","Volume",sndvolume,IniName);
+			Display();
+			return 0;
+		}
+		case IDM_STUDIO_SPEED:
+		case IDM_STUDIO_SELECT_LAYOUT:
+		case IDM_STUDIO_SLOTS:
+		{
+			POINT pt;
+			GetCursorPos(&pt); ScreenToClient(hwnd,&pt);
+			if(wParam==IDM_STUDIO_SPEED) StudioSpeedPopup(hwnd,pt);
+			else if(wParam==IDM_STUDIO_SELECT_LAYOUT) SelectStudioLayout(hwnd,pt);
+			else StudioSlotPopup(hwnd,pt);
+			Display();
+			return 0;
+		}
+		case IDM_STUDIO_SWAP:
+			LCDsSwap(video.swap==1?0:1);
+			return 0;
+		case IDM_STUDIO_ROTATE:
+			if(video.layout!=0) doLCDsLayout(0);
+			SetRotate(hwnd,(video.rotation_userset+90)%360);
+			return 0;
+		case IDM_STUDIO_AUTOHIDE:
+			video.studioAutoHide ^= 1;
+			WritePrivateProfileInt("Video","StudioAutoHide",video.studioAutoHide,IniName);
+			ShowStudioHud(hwnd);
+			return 0;
+		case IDM_STUDIO_BLACK:
+			video.studioBlack ^= 1;
+			WritePrivateProfileInt("Video","StudioBlack",video.studioBlack,IniName);
+			InvalidateStudioShell();
+			Display();
+			return 0;
+		case IDM_STUDIO_DELAY:
+			video.studioDelay=StudioLayout::Min(10,StudioLayout::Max(1,(int)lParam));
+			WritePrivateProfileInt("Video","StudioHideSeconds",video.studioDelay,IniName);
+			ShowStudioHud(hwnd);
+			return 0;
+		case IDM_STUDIO_DEMO:
+		{
+			const std::string demo=std::string(path.pathToModule)+"\\Windvale.nds";
+			if(!OpenCore(demo.c_str())) MessageBoxW(hwnd,L"Положите Windvale.nds рядом с эмулятором.",L"DeSmuME Studio",MB_ICONINFORMATION);
+			return 0;
+		}
+		case IDM_STUDIO_GAMEPAD:
+			GamepadPopup(hwnd);
+			return 0;
+		case IDM_STUDIO_GAMEPAD_AUTO:
+		case IDM_STUDIO_GAMEPAD_LABELS:
+		case IDM_STUDIO_GAMEPAD_OFF:
+			StudioGamepad::Select(wParam==IDM_STUDIO_GAMEPAD_AUTO ? StudioGamepad::Positions :
+				wParam==IDM_STUDIO_GAMEPAD_LABELS?StudioGamepad::Labels:StudioGamepad::Manual);
+			MainWindowToolbar->Refresh();
+			return 0;
+		case IDM_STUDIO_PAIR:
 		case IDM_STUDIO_LAYOUT:
 			ForceRatio = TRUE;
 			PadToInteger = FALSE;
 			vCenterResizedScr = TRUE;
-			screenSizeRatio = 1.3f;
+			screenSizeRatio = wParam==IDM_STUDIO_PAIR?1.0f:1.3f;
 			WritePrivateProfileInt("Video", "Window Force Ratio", 1, IniName);
 			WritePrivateProfileInt("Video", "Window Pad To Integer", 0, IniName);
 			WritePrivateProfileInt("Display", "Vertically Center Resized Screen", 1, IniName);
-			WritePrivateProfileString("Display", "Screen Size Ratio", "1.3", IniName);
+			WritePrivateProfileString("Display", "Screen Size Ratio", wParam==IDM_STUDIO_PAIR?"1.0":"1.3", IniName);
 			doLCDsLayout(1);
 			UpdateWndRects(hwnd);
+			InvalidateStudioShell();
 			InvalidateRect(hwnd, NULL, FALSE);
+			Display();
 			return 0;
-		case IDM_CONFIG:
-			RunConfig(CONFIGSCREEN_INPUT);
+		case IDM_STUDIO_BOTTOMBAR:
+			video.studioBar ^= 1;
+			if(video.studioBar) ShowStudioHud(hwnd); else ClearStudioHud(hwnd);
+			WritePrivateProfileInt("Video", "StudioBottomBar", video.studioBar, IniName);
+			UpdateWndRects(hwnd);
+			InvalidateStudioShell();
+			InvalidateRect(hwnd, NULL, FALSE);
+			Display();
 			return 0;
-		case IDM_HOTKEY_CONFIG:
-			RunConfig(CONFIGSCREEN_HOTKEY);
+		case IDM_STUDIO_SUBLEFT:
+			video.studioSubLeft ^= 1;
+			WritePrivateProfileInt("Video", "StudioSubLeft", video.studioSubLeft, IniName);
+			UpdateWndRects(hwnd);
+			InvalidateStudioShell();
+			InvalidateRect(hwnd, NULL, FALSE);
+			Display();
 			return 0;
-		case IDM_FIRMSETTINGS:
-			if (AreMovieEmulationSettingsActive())
-			{
-				MessageBox(hwnd, "The current settings have been set by a movie. Reset or unload the current game if you want to restore your saved settings.\n\n"
-					"If you make changes here, the new settings will overwrite your currently saved settings.", "Movie Settings Active", MB_OK);
-			}
-			RunConfig(CONFIGSCREEN_FIRMWARE);
+		case IDM_STUDIO_FULLSCREEN:
+			FinishStudioVolume(hwnd);
+			ToggleFullscreen();
 			return 0;
-		case IDM_SOUNDSETTINGS:
-			RunConfig(CONFIGSCREEN_SOUND);
+		case IDM_STUDIO_DETAILS:
+			video.studioChromeDetails ^= 1;
+			WritePrivateProfileInt("Video", "StudioChromeDetails", video.studioChromeDetails, IniName);
+			UpdateWndRects(hwnd);
+			InvalidateStudioShell();
+			InvalidateRect(hwnd, NULL, FALSE);
+			Display();
 			return 0;
-		case IDM_WIFISETTINGS:
-			RunConfig(CONFIGSCREEN_WIFI);
+		case IDM_STUDIO_THEME_FOREST:
+		case IDM_STUDIO_THEME_MIDNIGHT:
+		case IDM_STUDIO_THEME_WARM:
+		case IDM_STUDIO_SET_THEME:
+			video.studioTheme = StudioLayout::ValidTheme(LOWORD(wParam) == IDM_STUDIO_SET_THEME
+				? static_cast<int>(lParam) : LOWORD(wParam) - IDM_STUDIO_THEME_FOREST);
+			WritePrivateProfileInt("Video", "StudioTheme", video.studioTheme, IniName);
+			StudioTheme::SetTheme(video.studioTheme);
+			StudioTheme::RefreshMainWindow(hwnd);
+			if (MainWindowToolbar) MainWindowToolbar->Refresh();
+			InvalidateStudioShell();
+			InvalidateRect(hwnd, NULL, FALSE);
+			Display();
 			return 0;
-		case IDM_EMULATIONSETTINGS:
-			if (AreMovieEmulationSettingsActive())
-			{
-				MessageBox(hwnd, "The current settings have been set by a movie. Reset or unload the current game if you want to restore your saved settings.\n\n"
-					"If you make changes here (whether you reset now or not), the new settings will overwrite your currently saved settings.", "Movie Settings Active", MB_OK);
-			}
-			RunConfig(CONFIGSCREEN_EMULATION);
-			return 0;
-		case IDM_MICROPHONESETTINGS:
-			RunConfig(CONFIGSCREEN_MICROPHONE);
-			return 0;
-		case IDM_PATHSETTINGS:
-			RunConfig(CONFIGSCREEN_PATHSETTINGS);
-			return 0;
-
 		case IDM_GAME_INFO:
 			{
 				//CreateDialogW(hAppInst, MAKEINTRESOURCEW(IDD_GAME_INFO), hwnd, GinfoView_Proc);
@@ -4923,14 +5398,6 @@ DOKEYDOWN:
 
 		case IDM_PAUSE:
 			TogglePause();
-			return 0;
-
-		case IDM_SLOT1:
-			slot1Dialog(hwnd);
-			return 0;
-
-		case IDM_GBASLOT:
-			GBAslotDialog(hwnd);
 			return 0;
 
 		case IDM_CHEATS_LIST:
@@ -5126,6 +5593,8 @@ DOKEYDOWN:
 			WritePrivateProfileInt("Video","Display Method", DISPMETHOD_DDRAW_HW, IniName);
 			ddraw.createSurfaces(hwnd);
 			SetDisplayNeedsBufferUpdates();
+			if (MainWindowToolbar) MainWindowToolbar->Refresh();
+			InvalidateStudioShell();
 			break;
 
 		case ID_DISPLAYMETHOD_DIRECTDRAWSW:
@@ -5134,12 +5603,16 @@ DOKEYDOWN:
 			WritePrivateProfileInt("Video","Display Method", DISPMETHOD_DDRAW_SW, IniName);
 			ddraw.createSurfaces(hwnd);
 			SetDisplayNeedsBufferUpdates();
+			if (MainWindowToolbar) MainWindowToolbar->Refresh();
+			InvalidateStudioShell();
 			break;
 
 		case ID_DISPLAYMETHOD_OPENGL:
 			displayMethod = DISPMETHOD_OPENGL;
 			WritePrivateProfileInt("Video","Display Method", DISPMETHOD_OPENGL, IniName);
 			SetDisplayNeedsBufferUpdates();
+			if (MainWindowToolbar) MainWindowToolbar->Refresh();
+			InvalidateStudioShell();
 			break;
 
 		case ID_DISPLAYMETHOD_FILTER:
@@ -5163,36 +5636,6 @@ DOKEYDOWN:
 		case ID_LOADTORAM:
 			CommonSettings.loadToMemory = true;
 			WritePrivateProfileBool("General", "ROM Loading Mode", CommonSettings.loadToMemory, IniName);
-			return 0;
-
-		case IDM_3DCONFIG:
-			{
-				bool tpaused = false;
-				if(execute) 
-				{
-					tpaused = true;
-					NDS_Pause();
-				}
-
-				DialogBoxW(hAppInst, MAKEINTRESOURCEW(IDD_3DSETTINGS), hwnd, (DLGPROC)GFX3DSettingsDlgProc);
-
-				if(tpaused) NDS_UnPause();
-			}
-			return 0;
-
-		case IDD_FONTCONFIG:
-			{
-				bool tpaused = false;
-				if(execute)
-				{
-					tpaused = true;
-					NDS_Pause();
-				}
-
-				DialogBoxW(hAppInst, MAKEINTRESOURCEW(IDD_FONTSETTINGS), hwnd, (DLGPROC)HUDFontSettingsDlgProc);
-
-				if(tpaused) NDS_UnPause();
-			}
 			return 0;
 
 		case IDC_FRAMESKIPAUTO:
@@ -5494,10 +5937,15 @@ DOKEYDOWN:
 
 				bool nowvisible = !MainWindowToolbar->Visible();
 				MainWindowToolbar->Show(nowvisible);
+				SetMenu(hwnd,nowvisible?NULL:mainMenu);
 
 				MainWindow->setClientSize(rc.right-rc.left, rc.bottom-rc.top);
 
 				WritePrivateProfileBool("Display", "Show Toolbar", nowvisible, IniName);
+				UpdateWndRects(hwnd);
+				InvalidateStudioShell();
+				InvalidateRect(hwnd, NULL, FALSE);
+				Display();
 
 				if (maximized)
 				{
@@ -5586,7 +6034,8 @@ DOKEYDOWN:
 							ClientToScreen(hwnd, &pt);
 
 							// Finally show the menu; once the user chose a ROM, we'll get a WM_COMMAND
-							TrackPopupMenu(_rrmenu, 0, pt.x, pt.y, 0, hwnd, NULL);
+							const UINT command=StudioMenu::Track(hwnd,_rrmenu,pt);
+							if(command) PostMessage(hwnd, WM_COMMAND,command,0);
 							return TBDDRET_DEFAULT;
 						}
 					}
@@ -5645,859 +6094,6 @@ void Change3DCoreWithFallbackAndSave(int newCore)
 	GPU->Set3DRendererByID(newCore);
 
 	WritePrivateProfileInt("3D", "Renderer", newCore, IniName);
-}
-
-LRESULT CALLBACK HUDFontSettingsDlgProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
-{
-	switch(msg)
-	{
-		case WM_INITDIALOG:
-		{
-			for(int i=0;i<font_Nums;i++) ComboBox_AddString(GetDlgItem(hw, IDC_FONTCOMBO), fonts_list[i].name);
-			ComboBox_SetCurSel(GetDlgItem(hw, IDC_FONTCOMBO),GetPrivateProfileInt("Display","HUD Font", font_Nums-1, IniName));
-		}
-		return TRUE;
-
-		case WM_COMMAND:
-		{
-			switch(LOWORD(wp))
-			{
-			case IDOK:
-				{
-					int i = ComboBox_GetCurSel(GetDlgItem(hw, IDC_FONTCOMBO));
-					aggDraw.hud->setFont(fonts_list[i].name);
-					WritePrivateProfileInt("Display","HUD Font", i, IniName);
-				}
-			case IDCANCEL:
-				{
-					EndDialog(hw, TRUE);
-				}
-				return TRUE;
-			}
-			return TRUE;
-		}
-	}
-	return FALSE;
-}
-LRESULT CALLBACK GFX3DSettingsDlgProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
-{
-	switch(msg)
-	{
-	case WM_INITDIALOG:
-		{
-			const char MSAADescriptions[6][9] = {"Disabled", "2x", "4x", "8x", "16x", "32x"};
-
-			if (!didGetMaxSamples)
-			{
-				if (cur3DCore != 0 && cur3DCore != 2) //Get max device samples from the current renderer only if it's OpenGL.
-				{
-					maxSamples = CurrentRenderer->GetDeviceInfo().maxSamples;
-					didGetMaxSamples = true;
-				}
-				else
-				{
-					bool isTempContextCreated = windows_opengl_init(); //Create a context just to get max device samples.
-					if (isTempContextCreated) //Creating it here because it's only needed in this window.
-					{
-						GLint maxSamplesOGL = 0;
-#if defined(GL_MAX_SAMPLES)
-						glGetIntegerv(GL_MAX_SAMPLES, &maxSamplesOGL);
-#elif defined(GL_MAX_SAMPLES_EXT)
-						glGetIntegerv(GL_MAX_SAMPLES_EXT, &maxSamplesOGL);
-#endif
-						maxSamples = maxSamplesOGL;
-						didGetMaxSamples = true;
-					}
-				}
-			}
-
-			CheckDlgButton(hw, IDC_INTERPOLATECOLOR, CommonSettings.GFX3D_HighResolutionInterpolateColor);
-			CheckDlgButton(hw, IDC_3DSETTINGS_LINEHACK, CommonSettings.GFX3D_LineHack);
-			CheckDlgButton(hw, IDC_TXTHACK, CommonSettings.GFX3D_TXTHack);
-			CheckDlgButton(hw, IDC_TEX_DEPOSTERIZE, CommonSettings.GFX3D_Renderer_TextureDeposterize);
-			CheckDlgButton(hw, IDC_3DSETTINGS_EDGEMARK, CommonSettings.GFX3D_EdgeMark);
-			CheckDlgButton(hw, IDC_3DSETTINGS_FOG, CommonSettings.GFX3D_Fog);
-			CheckDlgButton(hw, IDC_3DSETTINGS_TEXTURE, CommonSettings.GFX3D_Texture);
-			CheckDlgButton(hw, IDC_TEX_SMOOTH, CommonSettings.GFX3D_Renderer_TextureSmoothing);
-			CheckDlgButton(hw, IDC_SHADOW_POLYGONS, CommonSettings.OpenGL_Emulation_ShadowPolygon);
-			CheckDlgButton(hw, IDC_S_0_ALPHA_BLEND, CommonSettings.OpenGL_Emulation_SpecialZeroAlphaBlending);
-			CheckDlgButton(hw, IDC_NDS_DEPTH_CALC, CommonSettings.OpenGL_Emulation_NDSDepthCalculation);
-			CheckDlgButton(hw, IDC_DEPTH_L_EQUAL_PF, CommonSettings.OpenGL_Emulation_DepthLEqualPolygonFacing);
-
-			SendDlgItemMessage(hw, IDC_NUD_PRESCALEHD, UDM_SETRANGE, 0, MAKELPARAM(16, 1));
-			SendDlgItemMessage(hw, IDC_NUD_PRESCALEHD, UDM_SETPOS, 0, (LPARAM)WinGPUEvent->GetFramebufferDimensionsByScaleFactorInteger());
-
-			// Generate the Color Depth pop-up menu
-			ComboBox_AddString(GetDlgItem(hw, IDC_GPU_COLOR_DEPTH), "15 bit");
-			ComboBox_AddString(GetDlgItem(hw, IDC_GPU_COLOR_DEPTH), "18 bit");
-			ComboBox_AddString(GetDlgItem(hw, IDC_GPU_COLOR_DEPTH), "24 bit");
-			ComboBox_SetCurSel(GetDlgItem(hw, IDC_GPU_COLOR_DEPTH), 1);
-			// Generate the Texture Scaling pop-up menu
-			ComboBox_AddString(GetDlgItem(hw, IDC_TEXSCALE), "1x");
-			ComboBox_AddString(GetDlgItem(hw, IDC_TEXSCALE), "2x");
-			ComboBox_AddString(GetDlgItem(hw, IDC_TEXSCALE), "4x");
-			ComboBox_SetCurSel(GetDlgItem(hw, IDC_TEXSCALE), 0);
-
-			for (int i = 0; i < 3; i++)
-			{
-				if (gpu_bpp == possibleBPP[i])
-				{
-					ComboBox_SetCurSel(GetDlgItem(hw, IDC_GPU_COLOR_DEPTH), i);
-				}
-				if (CommonSettings.GFX3D_Renderer_TextureScalingFactor == possibleTexScale[i])
-				{
-					ComboBox_SetCurSel(GetDlgItem(hw, IDC_TEXSCALE), i);
-				}
-			}
-
-			if (CommonSettings.GFX3D_Renderer_MultisampleSize > maxSamples) 
-			{
-				CommonSettings.GFX3D_Renderer_MultisampleSize = maxSamples;
-				WritePrivateProfileInt("3D", "MultisampleSize", maxSamples, IniName);
-			}
-
-			// Generate the MSAA pop-up menu
-			ComboBox_AddString(GetDlgItem(hw, IDC_MULTISAMPLE_SIZE), MSAADescriptions[0]);
-			ComboBox_SetCurSel(GetDlgItem(hw, IDC_MULTISAMPLE_SIZE), 0);
-			for (int i = 1, z = 2; z <= maxSamples; i++, z*=2)
-			{
-				ComboBox_AddString(GetDlgItem(hw, IDC_MULTISAMPLE_SIZE), MSAADescriptions[i]);
-				if (z == CommonSettings.GFX3D_Renderer_MultisampleSize) 
-				{
-					ComboBox_SetCurSel(GetDlgItem(hw, IDC_MULTISAMPLE_SIZE), i);
-				}
-			}
-
-			// Generate the 3D Rendering Engine pop-up menu
-			for (int i = 0; core3DList[i] != NULL; i++)
-			{
-				ComboBox_AddString(GetDlgItem(hw, IDC_3DCORE), core3DList[i]->name);
-			}
-			ComboBox_SetCurSel(GetDlgItem(hw, IDC_3DCORE), cur3DCore);
-		}
-		return TRUE;
-	case WM_COMMAND:
-		{
-			switch(LOWORD(wp))
-			{
-			case IDOK:
-				{
-					CommonSettings.GFX3D_HighResolutionInterpolateColor = IsDlgCheckboxChecked(hw, IDC_INTERPOLATECOLOR);
-					CommonSettings.GFX3D_LineHack = IsDlgCheckboxChecked(hw, IDC_3DSETTINGS_LINEHACK);
-					CommonSettings.GFX3D_TXTHack = IsDlgCheckboxChecked(hw, IDC_TXTHACK);
-					gpu_bpp = possibleBPP[SendDlgItemMessage(hw, IDC_GPU_COLOR_DEPTH, CB_GETCURSEL, 0, 0)];
-					CommonSettings.GFX3D_Renderer_TextureScalingFactor = possibleTexScale[SendDlgItemMessage(hw, IDC_TEXSCALE, CB_GETCURSEL, 0, 0)];
-					CommonSettings.GFX3D_Renderer_TextureDeposterize = IsDlgCheckboxChecked(hw, IDC_TEX_DEPOSTERIZE);
-					CommonSettings.GFX3D_EdgeMark = IsDlgCheckboxChecked(hw, IDC_3DSETTINGS_EDGEMARK);
-					CommonSettings.GFX3D_Fog = IsDlgCheckboxChecked(hw, IDC_3DSETTINGS_FOG);
-					CommonSettings.GFX3D_Texture = IsDlgCheckboxChecked(hw, IDC_3DSETTINGS_TEXTURE);
-					CommonSettings.GFX3D_Renderer_MultisampleSize = possibleMSAA[SendDlgItemMessage(hw, IDC_MULTISAMPLE_SIZE, CB_GETCURSEL, 0, 0)];
-					CommonSettings.GFX3D_Renderer_TextureSmoothing = IsDlgCheckboxChecked(hw, IDC_TEX_SMOOTH);
-					CommonSettings.OpenGL_Emulation_ShadowPolygon = IsDlgCheckboxChecked(hw, IDC_SHADOW_POLYGONS);
-					CommonSettings.OpenGL_Emulation_SpecialZeroAlphaBlending = IsDlgCheckboxChecked(hw, IDC_S_0_ALPHA_BLEND);
-					CommonSettings.OpenGL_Emulation_NDSDepthCalculation = IsDlgCheckboxChecked(hw, IDC_NDS_DEPTH_CALC);
-					CommonSettings.OpenGL_Emulation_DepthLEqualPolygonFacing = IsDlgCheckboxChecked(hw, IDC_DEPTH_L_EQUAL_PF);
-					
-					int newPrescaleHD = (int)WinGPUEvent->GetFramebufferDimensionsByScaleFactorInteger();
-					LRESULT scaleResult = SendDlgItemMessage(hw, IDC_NUD_PRESCALEHD, UDM_GETPOS, 0, 0);
-					if (HIWORD(scaleResult) == 0)
-					{
-						newPrescaleHD = LOWORD(scaleResult);
-					}
-
-					WinGPUEvent->SetFramebufferDimensionsByScaleFactorInteger(newPrescaleHD);
-					Change3DCoreWithFallbackAndSave(ComboBox_GetCurSel(GetDlgItem(hw, IDC_3DCORE)));
-					SyncGpuBpp();
-
-					WritePrivateProfileBool("3D", "HighResolutionInterpolateColor", CommonSettings.GFX3D_HighResolutionInterpolateColor, IniName);
-					WritePrivateProfileBool("3D", "EnableTXTHack", CommonSettings.GFX3D_TXTHack, IniName);
-					WritePrivateProfileBool("3D", "EnableLineHack", CommonSettings.GFX3D_LineHack, IniName);
-					WritePrivateProfileInt ("3D", "PrescaleHD", newPrescaleHD, IniName);
-					WritePrivateProfileInt ("3D", "GpuBpp", gpu_bpp, IniName);
-					WritePrivateProfileInt ("3D", "TextureScalingFactor", CommonSettings.GFX3D_Renderer_TextureScalingFactor, IniName);
-					WritePrivateProfileBool("3D", "TextureDeposterize", CommonSettings.GFX3D_Renderer_TextureDeposterize, IniName);
-					WritePrivateProfileBool("3D", "EnableEdgeMark", CommonSettings.GFX3D_EdgeMark, IniName);
-					WritePrivateProfileBool("3D", "EnableFog", CommonSettings.GFX3D_Fog, IniName);
-					WritePrivateProfileBool("3D", "EnableTexture", CommonSettings.GFX3D_Texture, IniName);
-					WritePrivateProfileInt ("3D", "MultisampleSize", CommonSettings.GFX3D_Renderer_MultisampleSize, IniName);
-					WritePrivateProfileBool("3D", "TextureSmooth", CommonSettings.GFX3D_Renderer_TextureSmoothing, IniName);
-					WritePrivateProfileBool("3D", "EnableShadowPolygon", CommonSettings.OpenGL_Emulation_ShadowPolygon, IniName);
-					WritePrivateProfileBool("3D", "EnableSpecialZeroAlphaBlending", CommonSettings.OpenGL_Emulation_SpecialZeroAlphaBlending, IniName);
-					WritePrivateProfileBool("3D", "EnableNDSDepthCalculation", CommonSettings.OpenGL_Emulation_NDSDepthCalculation, IniName);
-					WritePrivateProfileBool("3D", "EnableDepthLEqualPolygonFacing", CommonSettings.OpenGL_Emulation_DepthLEqualPolygonFacing, IniName);
-				}
-			case IDCANCEL:
-				{
-					EndDialog(hw, TRUE);
-				}
-				return TRUE;
-			case IDC_DEFAULT:
-				{
-					ComboBox_SetCurSel(GetDlgItem(hw, IDC_3DCORE), GPU3D_DEFAULT);
-					//CommonSettings.gfx3d_flushMode = 0;
-					//WritePrivateProfileInt("3D", "AlternateFlush", CommonSettings.gfx3d_flushMode, IniName);
-				}
-				return TRUE;
-			}
-
-			return TRUE;
-		}
-	}
-
-	return FALSE;
-}
-
-LRESULT CALLBACK EmulationSettingsDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
-{
-	switch(uMsg)
-	{
-	case WM_INITDIALOG:
-		{
-			HWND cur;
-
-			CheckDlgItem(hDlg,IDC_CHECKBOX_DEBUGGERMODE,CommonSettings.DebugConsole);
-			CheckDlgItem(hDlg,IDC_CHECKBOX_ENSATAEMULATION,CommonSettings.EnsataEmulation);
-			CheckDlgItem(hDlg, IDC_CHECBOX_ADVANCEDTIMING, CommonSettings.advanced_timing);
-			CheckDlgItem(hDlg, IDC_CHECKBOX_GAMEHACKS, CommonSettings.gamehacks.en);
-			CheckDlgItem(hDlg,IDC_USEEXTBIOS,CommonSettings.UseExtBIOS);
-			CheckDlgItem(hDlg, IDC_BIOSSWIS, CommonSettings.SWIFromBIOS);
-			CheckDlgItem(hDlg, IDC_PATCHSWI3, CommonSettings.PatchSWI3);
-			SetDlgItemText(hDlg, IDC_ARM9BIOS, CommonSettings.ARM9BIOS);
-			SetDlgItemText(hDlg, IDC_ARM7BIOS, CommonSettings.ARM7BIOS);
-			CheckDlgItem(hDlg, IDC_CHECKBOX_DYNAREC, CommonSettings.use_jit);
-#ifdef HAVE_JIT
-			EnableWindow(GetDlgItem(hDlg, IDC_JIT_BLOCK_SIZE), CommonSettings.use_jit?true:false);
-			char buf[4] = {0};
-			itoa(CommonSettings.jit_max_block_size, &buf[0], 10);
-			SetDlgItemText(hDlg, IDC_JIT_BLOCK_SIZE, buf);
-#else
-			EnableWindow(GetDlgItem(hDlg, IDC_CHECKBOX_DYNAREC), false);
-#endif
-
-			if(CommonSettings.UseExtBIOS == false)
-			{
-				cur = GetDlgItem(hDlg, IDC_ARM9BIOS);
-				EnableWindow(cur, FALSE);
-				cur = GetDlgItem(hDlg, IDC_ARM9BIOSBROWSE);
-				EnableWindow(cur, FALSE);
-				cur = GetDlgItem(hDlg, IDC_ARM7BIOS);
-				EnableWindow(cur, FALSE);
-				cur = GetDlgItem(hDlg, IDC_ARM7BIOSBROWSE);
-				EnableWindow(cur, FALSE);
-				cur = GetDlgItem(hDlg, IDC_BIOSSWIS);
-				EnableWindow(cur, FALSE);
-				cur = GetDlgItem(hDlg, IDC_PATCHSWI3);
-				EnableWindow(cur, FALSE);
-			}
-
-			CheckDlgButton(hDlg, IDC_USEEXTFIRMWARE, ((CommonSettings.UseExtFirmware == true) ? BST_CHECKED : BST_UNCHECKED));
-			SetDlgItemText(hDlg, IDC_FIRMWARE, CommonSettings.ExtFirmwarePath);
-			CheckDlgButton(hDlg, IDC_FIRMWAREBOOT, ((CommonSettings.BootFromFirmware == true) ? BST_CHECKED : BST_UNCHECKED));
-			CheckDlgButton(hDlg, IDC_FIRMWAREEXTUSER, ((CommonSettings.UseExtFirmwareSettings == true) ? BST_CHECKED : BST_UNCHECKED));
-
-			if(CommonSettings.UseExtFirmware == false)
-			{
-				cur = GetDlgItem(hDlg, IDC_FIRMWARE);
-				EnableWindow(cur, FALSE);
-				cur = GetDlgItem(hDlg, IDC_FIRMWAREBROWSE);
-				EnableWindow(cur, FALSE);
-			}
-
-			if((CommonSettings.UseExtBIOS == false) || (CommonSettings.UseExtFirmware == false))
-			{
-				cur = GetDlgItem(hDlg, IDC_FIRMWAREBOOT);
-				EnableWindow(cur, FALSE);
-			}
-
-			if(CommonSettings.UseExtFirmware == false)
-			{
-				cur = GetDlgItem(hDlg, IDC_FIRMWAREEXTUSER);
-				EnableWindow(cur, FALSE);
-			}
-		}
-		return TRUE;
-
-	case WM_COMMAND:
-		{
-			switch(LOWORD(wParam))
-			{
-			case IDOK:
-				{
-					HWND cur;
-					int val = 0;
-#ifdef HAVE_JIT
-					u32 jit_size = 0;
-					if (IsDlgCheckboxChecked(hDlg, IDC_CHECKBOX_DYNAREC))
-					{
-						char jit_size_buf[4] = {0};
-
-						memset(&jit_size_buf[0], 0, sizeof(jit_size_buf));
-						cur = GetDlgItem(hDlg, IDC_JIT_BLOCK_SIZE);
-						GetWindowText(cur, jit_size_buf, sizeof(jit_size_buf));
-						jit_size = atoi(jit_size_buf);
-						if ((jit_size < 1) || (jit_size > 100))
-						{
-							MessageBox(hDlg, "JIT block size should be in range 1..100\nTry again", "DeSmuME", MB_OK | MB_ICONERROR);
-							return FALSE;
-						}
-					}
-#endif
-					if(romloaded)
-						val = MessageBox(hDlg, "The current ROM needs to be reset to apply changes.\nReset now ?", "DeSmuME", (MB_YESNO | MB_ICONQUESTION));
-
-					UnloadMovieEmulationSettings();
-
-					CommonSettings.UseExtBIOS = IsDlgCheckboxChecked(hDlg, IDC_USEEXTBIOS);
-					cur = GetDlgItem(hDlg, IDC_ARM9BIOS);
-					GetWindowText(cur, CommonSettings.ARM9BIOS, 256);
-					cur = GetDlgItem(hDlg, IDC_ARM7BIOS);
-					GetWindowText(cur, CommonSettings.ARM7BIOS, 256);
-					CommonSettings.SWIFromBIOS = IsDlgCheckboxChecked(hDlg, IDC_BIOSSWIS);
-					CommonSettings.PatchSWI3 = IsDlgCheckboxChecked(hDlg, IDC_PATCHSWI3);
-
-					CommonSettings.UseExtFirmware = IsDlgCheckboxChecked(hDlg, IDC_USEEXTFIRMWARE);
-					cur = GetDlgItem(hDlg, IDC_FIRMWARE);
-					GetWindowText(cur, CommonSettings.ExtFirmwarePath, 256);
-					CommonSettings.BootFromFirmware = IsDlgCheckboxChecked(hDlg, IDC_FIRMWAREBOOT);
-					CommonSettings.UseExtFirmwareSettings = IsDlgCheckboxChecked(hDlg, IDC_FIRMWAREEXTUSER);
-
-					CommonSettings.DebugConsole = IsDlgCheckboxChecked(hDlg, IDC_CHECKBOX_DEBUGGERMODE);
-					CommonSettings.EnsataEmulation = IsDlgCheckboxChecked(hDlg, IDC_CHECKBOX_ENSATAEMULATION);
-					CommonSettings.advanced_timing = IsDlgCheckboxChecked(hDlg, IDC_CHECBOX_ADVANCEDTIMING);
-					CommonSettings.gamehacks.en = IsDlgCheckboxChecked(hDlg, IDC_CHECKBOX_GAMEHACKS);
-#ifdef HAVE_JIT
-					CommonSettings.use_jit = IsDlgCheckboxChecked(hDlg, IDC_CHECKBOX_DYNAREC);
-					if (CommonSettings.use_jit)
-					{
-						CommonSettings.jit_max_block_size = jit_size;
-						WritePrivateProfileInt("Emulation", "JitSize", CommonSettings.jit_max_block_size, IniName);
-					}
-#endif
-
-					WritePrivateProfileInt("Emulation", "DebugConsole", ((CommonSettings.DebugConsole == true) ? 1 : 0), IniName);
-					WritePrivateProfileInt("Emulation", "EnsataEmulation", ((CommonSettings.EnsataEmulation == true) ? 1 : 0), IniName);
-					WritePrivateProfileBool("Emulation", "AdvancedTiming", CommonSettings.advanced_timing, IniName);
-					WritePrivateProfileBool("Emulation", "GameHacks", CommonSettings.gamehacks.en, IniName);
-					WritePrivateProfileInt("BIOS", "UseExtBIOS", ((CommonSettings.UseExtBIOS == true) ? 1 : 0), IniName);
-					WritePrivateProfileString("BIOS", "ARM9BIOSFile", CommonSettings.ARM9BIOS, IniName);
-					WritePrivateProfileString("BIOS", "ARM7BIOSFile", CommonSettings.ARM7BIOS, IniName);
-					WritePrivateProfileInt("BIOS", "SWIFromBIOS", ((CommonSettings.SWIFromBIOS == true) ? 1 : 0), IniName);
-					WritePrivateProfileInt("BIOS", "PatchSWI3", ((CommonSettings.PatchSWI3 == true) ? 1 : 0), IniName);
-
-					WritePrivateProfileInt("Firmware", "UseExtFirmware", ((CommonSettings.UseExtFirmware == true) ? 1 : 0), IniName);
-					WritePrivateProfileString("Firmware", "FirmwareFile", CommonSettings.ExtFirmwarePath, IniName);
-					WritePrivateProfileInt("Firmware", "BootFromFirmware", ((CommonSettings.BootFromFirmware == true) ? 1 : 0), IniName);
-					WritePrivateProfileInt("Firmware", "UseExtFirmwareSettings", ((CommonSettings.UseExtFirmwareSettings == true) ? 1 : 0), IniName);
-#ifdef HAVE_JIT
-					WritePrivateProfileInt("Emulation", "CPUmode", ((CommonSettings.use_jit == true) ? 1 : 0), IniName);
-#endif
-
-					if(val == IDYES)
-					{
-						NDS_Reset();
-					}
-				}
-			case IDCANCEL:
-				{
-					EndDialog(hDlg, TRUE);
-				}
-				return TRUE;
-
-			case IDC_USEEXTBIOS:
-				{
-					HWND cur;
-					BOOL enable = IsDlgButtonChecked(hDlg, IDC_USEEXTBIOS);
-
-					cur = GetDlgItem(hDlg, IDC_ARM9BIOS);
-					EnableWindow(cur, enable);
-					cur = GetDlgItem(hDlg, IDC_ARM9BIOSBROWSE);
-					EnableWindow(cur, enable);
-					cur = GetDlgItem(hDlg, IDC_ARM7BIOS);
-					EnableWindow(cur, enable);
-					cur = GetDlgItem(hDlg, IDC_ARM7BIOSBROWSE);
-					EnableWindow(cur, enable);
-					cur = GetDlgItem(hDlg, IDC_BIOSSWIS);
-					EnableWindow(cur, enable);
-					cur = GetDlgItem(hDlg, IDC_PATCHSWI3);
-					EnableWindow(cur, enable);
-					cur = GetDlgItem(hDlg, IDC_FIRMWAREBOOT);
-					EnableWindow(cur, (enable && IsDlgButtonChecked(hDlg, IDC_USEEXTFIRMWARE)));
-				}
-				return TRUE;
-
-			case IDC_USEEXTFIRMWARE:
-				{
-					HWND cur;
-					BOOL enable = IsDlgButtonChecked(hDlg, IDC_USEEXTFIRMWARE);
-
-					cur = GetDlgItem(hDlg, IDC_FIRMWARE);
-					EnableWindow(cur, enable);
-					cur = GetDlgItem(hDlg, IDC_FIRMWAREBROWSE);
-					EnableWindow(cur, enable);
-					cur = GetDlgItem(hDlg, IDC_FIRMWAREBOOT);
-					EnableWindow(cur, (enable && IsDlgButtonChecked(hDlg, IDC_USEEXTBIOS)));
-					cur = GetDlgItem(hDlg, IDC_FIRMWAREEXTUSER);
-					EnableWindow(cur, (enable && IsDlgButtonChecked(hDlg, IDC_USEEXTFIRMWARE)));
-				}
-				return TRUE;
-
-			case IDC_ARM9BIOSBROWSE:
-			case IDC_ARM7BIOSBROWSE:
-			case IDC_FIRMWAREBROWSE:
-				{
-					char fileName[256] = "";
-					OPENFILENAME ofn;
-
-					ZeroMemory(&ofn, sizeof(ofn));
-					ofn.lStructSize = sizeof(ofn);
-					ofn.hwndOwner = hDlg;
-					ofn.lpstrFilter = "Binary file (*.bin)\0*.bin\0ROM file (*.rom)\0*.rom\0Any file(*.*)\0*.*\0\0";
-					ofn.nFilterIndex = 1;
-					ofn.lpstrFile = fileName;
-					ofn.nMaxFile = 256;
-					ofn.lpstrDefExt = "bin";
-					ofn.Flags = OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_FILEMUSTEXIST;
-					std::string dir = path.getpath(path.FIRMWARE);
-					ofn.lpstrInitialDir = dir.c_str();
-
-					if(GetOpenFileName(&ofn))
-					{
-						std::string dir = Path::GetFileDirectoryPath(fileName);
-						path.setpath(path.FIRMWARE, dir);
-						WritePrivateProfileStringW(LSECTION, FIRMWAREKEY, mbstowcs(dir).c_str(), IniNameW);
-
-						HWND cur;
-
-						switch(LOWORD(wParam))
-						{
-						case IDC_ARM9BIOSBROWSE: cur = GetDlgItem(hDlg, IDC_ARM9BIOS); break;
-						case IDC_ARM7BIOSBROWSE: cur = GetDlgItem(hDlg, IDC_ARM7BIOS); break;
-						case IDC_FIRMWAREBROWSE: cur = GetDlgItem(hDlg, IDC_FIRMWARE); break;
-						}
-
-						SetWindowText(cur, fileName);
-					}
-				}
-				return TRUE;
-			}
-
-			case IDC_CHECKBOX_DYNAREC:
-				EnableWindow(GetDlgItem(hDlg, IDC_JIT_BLOCK_SIZE), IsDlgCheckboxChecked(hDlg, IDC_CHECKBOX_DYNAREC));
-				return TRUE;
-		}
-		return TRUE;
-	}
-	
-	return FALSE;
-}
-
-LRESULT CALLBACK MicrophoneSettingsDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
-{
-	switch(uMsg)
-	{
-	case WM_INITDIALOG:
-		{
-			HWND cur;
-
-			CommonSettings.micMode = (MicMode)GetPrivateProfileInt("MicSettings", "MicMode", (int)MicMode_InternalNoise, IniName);
-			CheckDlgButton(hDlg, IDC_USEMICSAMPLE, ((CommonSettings.micMode == MicMode_Sample) ? BST_CHECKED : BST_UNCHECKED));
-			CheckDlgButton(hDlg, IDC_USEMICRAND, ((CommonSettings.micMode == MicMode_Random) ? BST_CHECKED : BST_UNCHECKED));
-			CheckDlgButton(hDlg, IDC_USENOISE, ((CommonSettings.micMode == MicMode_InternalNoise) ? BST_CHECKED : BST_UNCHECKED));
-			CheckDlgButton(hDlg, IDC_USEPHYSICAL, ((CommonSettings.micMode == MicMode_Physical) ? BST_CHECKED : BST_UNCHECKED));
-			GetPrivateProfileString("MicSettings", "MicSampleFile", "micsample.raw", MicSampleName, MAX_PATH, IniName);
-			SetDlgItemText(hDlg, IDC_MICSAMPLE, MicSampleName);
-
-			if(CommonSettings.micMode != MicMode_Sample)
-			{
-				cur = GetDlgItem(hDlg, IDC_MICSAMPLE);
-				EnableWindow(cur, FALSE);
-				cur = GetDlgItem(hDlg, IDC_MICSAMPLEBROWSE);
-				EnableWindow(cur, FALSE);
-			}
-		}
-		return TRUE;
-
-	case WM_COMMAND:
-		{
-			switch(LOWORD(wParam))
-			{
-			case IDOK:
-				{
-					int val = 0;
-
-					HWND cur;
-
-					if(IsDlgCheckboxChecked(hDlg, IDC_USEMICSAMPLE))
-						CommonSettings.micMode = MicMode_Sample;
-					else if(IsDlgCheckboxChecked(hDlg, IDC_USEMICRAND))
-						CommonSettings.micMode = MicMode_Random;
-					else if(IsDlgCheckboxChecked(hDlg, IDC_USENOISE))
-						CommonSettings.micMode = MicMode_InternalNoise;
-					else if(IsDlgCheckboxChecked(hDlg, IDC_USEPHYSICAL))
-						CommonSettings.micMode = MicMode_Physical;
-
-					cur = GetDlgItem(hDlg, IDC_MICSAMPLE);
-					GetWindowText(cur, MicSampleName, 256);
-	
-					WritePrivateProfileInt("MicSettings", "MicMode", (int)CommonSettings.micMode, IniName);
-					WritePrivateProfileString("MicSettings", "MicSampleFile", MicSampleName, IniName);
-					RefreshMicSettings();
-				}
-			case IDCANCEL:
-				{
-					EndDialog(hDlg, TRUE);
-				}
-				return TRUE;
-
-			case IDC_USENOISE:
-			case IDC_USEMICRAND:
-			case IDC_USEMICSAMPLE:
-				{
-					HWND cur;
-					BOOL enable = IsDlgButtonChecked(hDlg, IDC_USEMICSAMPLE);
-
-					cur = GetDlgItem(hDlg, IDC_MICSAMPLE);
-					EnableWindow(cur, enable);
-					cur = GetDlgItem(hDlg, IDC_MICSAMPLEBROWSE);
-					EnableWindow(cur, enable);
-				}
-				return TRUE;
-
-			case IDC_MICSAMPLEBROWSE:
-				{
-					char fileName[256] = "";
-					OPENFILENAME ofn;
-
-					ZeroMemory(&ofn, sizeof(ofn));
-					ofn.lStructSize = sizeof(ofn);
-					ofn.hwndOwner = hDlg;
-					ofn.lpstrFilter = "8bit PCM mono WAV file(*.wav)\0*.wav\0\0";
-					ofn.nFilterIndex = 1;
-					ofn.lpstrFile = fileName;
-					ofn.nMaxFile = 256;
-					ofn.lpstrDefExt = "wav";
-					ofn.Flags = OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_FILEMUSTEXIST;
-					std::string dir = path.getpath(path.SOUNDS);
-					ofn.lpstrInitialDir = dir.c_str();
-
-					if(GetOpenFileName(&ofn))
-					{
-						std::string dir = Path::GetFileDirectoryPath(fileName);
-						path.setpath(path.SOUNDS, dir);
-						WritePrivateProfileStringW(LSECTION, SOUNDKEY, mbstowcs(dir).c_str(), IniNameW);
-
-						HWND cur;
-
-						switch(LOWORD(wParam))
-						{
-						case IDC_MICSAMPLEBROWSE: cur = GetDlgItem(hDlg, IDC_MICSAMPLE); break;
-						}
-
-						SetWindowText(cur, fileName);
-					}
-				}
-				return TRUE;
-			}
-		}
-		return TRUE;
-	}
-	
-	return FALSE;
-}
-
-LRESULT CALLBACK WifiSettingsDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
-{
-	const bool isPCapSupported = wifiHandler->IsPCapSupported();
-	const WifiEmulationLevel emulationLevel = wifiHandler->GetSelectedEmulationLevel();
-
-	switch(uMsg)
-	{
-	case WM_INITDIALOG:
-		{
-#ifdef EXPERIMENTAL_WIFI_COMM
-			if (emulationLevel != WifiEmulationLevel_Off)
-			{
-				CheckDlgItem(hDlg, IDC_WIFI_ENABLED, TRUE);
-				CheckDlgItem(hDlg, IDC_WIFI_COMPAT, (emulationLevel == WifiEmulationLevel_Compatibility));
-			}
-			else
-			{
-				CheckDlgItem(hDlg, IDC_WIFI_ENABLED, FALSE);
-				CheckDlgItem(hDlg, IDC_WIFI_COMPAT, GetPrivateProfileBool("Wifi", "Compatibility Mode", FALSE, IniName));
-			}
-#else
-			CheckDlgItem(hDlg, IDC_WIFI_ENABLED, FALSE);
-			CheckDlgItem(hDlg, IDC_WIFI_COMPAT, FALSE);
-			EnableWindow(GetDlgItem(hDlg, IDC_WIFI_ENABLED), FALSE);
-			EnableWindow(GetDlgItem(hDlg, IDC_WIFI_COMPAT), FALSE);
-#endif
-
-			HWND deviceMenu = GetDlgItem(hDlg, IDC_BRIDGEADAPTER);
-			int menuItemCount = ComboBox_GetCount(deviceMenu);
-			std::vector<std::string> deviceStringList;
-			int curSel = 0;
-			BOOL enableWin = FALSE;
-			
-			for (int i = 0; i < menuItemCount; i++)
-			{
-				ComboBox_DeleteString(deviceMenu, 0);
-			}
-
-			if (isPCapSupported)
-			{
-				int deviceCount = wifiHandler->GetBridgeDeviceList(&deviceStringList);
-
-				if (deviceCount < 0)
-				{
-					ComboBox_AddString(deviceMenu, "Error: Searching for a device failed.");
-				}
-				else if (deviceCount == 0)
-				{
-					ComboBox_AddString(deviceMenu, "No devices were found.");
-				}
-				else
-				{
-					for (size_t i = 0; i < deviceCount; i++)
-					{
-						ComboBox_AddString(deviceMenu, deviceStringList[i].c_str());
-					}
-					curSel = CommonSettings.WifiBridgeDeviceID;
-					enableWin = TRUE;
-				}
-			}
-			else
-			{
-				ComboBox_AddString(deviceMenu, "Error: Could not load WinPcap.");
-			}
-			ComboBox_SetCurSel(deviceMenu, curSel);
-			EnableWindow(deviceMenu, enableWin);
-			
-		}
-		return TRUE;
-
-	case WM_COMMAND:
-		{
-			switch(LOWORD(wParam))
-			{
-			case IDOK:
-				{
-					int val = IDNO;
-					HWND cur;
-
-					if(romloaded)
-						val = MessageBox(hDlg, "The current ROM needs to be reset to apply changes.\nReset now ?", "DeSmuME", (MB_YESNO | MB_ICONQUESTION));
-
-#ifdef EXPERIMENTAL_WIFI_COMM
-					if (IsDlgCheckboxChecked(hDlg, IDC_WIFI_ENABLED))
-					{
-						if (IsDlgCheckboxChecked(hDlg, IDC_WIFI_COMPAT))
-							wifiHandler->SetEmulationLevel(WifiEmulationLevel_Compatibility);
-						else
-							wifiHandler->SetEmulationLevel(WifiEmulationLevel_Normal);
-					}
-					else
-						wifiHandler->SetEmulationLevel(WifiEmulationLevel_Off);
-
-					WritePrivateProfileBool("Wifi", "Enabled", IsDlgCheckboxChecked(hDlg, IDC_WIFI_ENABLED), IniName);
-					WritePrivateProfileBool("Wifi", "Compatibility Mode", IsDlgCheckboxChecked(hDlg, IDC_WIFI_COMPAT), IniName);
-#else
-					wifiHandler->SetEmulationLevel(WifiEmulationLevel_Off);
-#endif
-
-					cur = GetDlgItem(hDlg, IDC_BRIDGEADAPTER);
-					CommonSettings.WifiBridgeDeviceID = ComboBox_GetCurSel(cur);
-					wifiHandler->SetBridgeDeviceIndex(CommonSettings.WifiBridgeDeviceID);
-					WritePrivateProfileInt("Wifi", "BridgeAdapter", CommonSettings.WifiBridgeDeviceID, IniName);
-
-					if(val == IDYES)
-					{
-						NDS_Reset();
-					}
-				}
-			case IDCANCEL:
-				{
-					EndDialog(hDlg, TRUE);
-				}
-				return TRUE;
-			}
-		}
-		return TRUE;
-	}
-
-	return FALSE;
-}
-
-static void SoundSettings_updateVolumeReadout(HWND hDlg)
-{
-	SetDlgItemInt(hDlg,IDC_VOLUME,SendMessage(GetDlgItem(hDlg,IDC_SLVOLUME),TBM_GETPOS,0,0),FALSE);
-}
-
-static void SoundSettings_updateSynchMode(HWND hDlg)
-{
-	BOOL en = IsDlgCheckboxChecked(hDlg,IDC_SYNCHMODE_SYNCH)?TRUE:FALSE;
-	EnableWindow(GetDlgItem(hDlg,IDC_GROUP_SYNCHMETHOD),en);
-	EnableWindow(GetDlgItem(hDlg,IDC_SYNCHMETHOD_N),en);
-	EnableWindow(GetDlgItem(hDlg,IDC_SYNCHMETHOD_Z),en);
-	EnableWindow(GetDlgItem(hDlg,IDC_SYNCHMETHOD_P),en);
-}
-
-static LRESULT CALLBACK SoundSettingsDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
-{
-	static UINT_PTR timerid=0;
-	switch (uMsg)
-	{
-	case WM_INITDIALOG:
-		{
-			int i;
-			char tempstr[MAX_PATH];
-			
-			// Setup Sound Core Combo box
-			SendDlgItemMessage(hDlg, IDC_SOUNDCORECB, CB_RESETCONTENT, 0, 0);
-			SendDlgItemMessage(hDlg, IDC_SOUNDCORECB, CB_ADDSTRING, 0, (LPARAM)"None");
-
-			for (i = 1; SNDCoreList[i] != NULL; i++)
-				SendDlgItemMessage(hDlg, IDC_SOUNDCORECB, CB_ADDSTRING, 0, (LPARAM)SNDCoreList[i]->Name);
-
-			// Set Selected Sound Core
-			for (i = 0; SNDCoreList[i] != NULL; i++)
-			{
-				if (sndcoretype == SNDCoreList[i]->id)
-					SendDlgItemMessage(hDlg, IDC_SOUNDCORECB, CB_SETCURSEL, i, 0);
-			}
-
-			//update the synch mode
-			CheckDlgItem(hDlg,IDC_SYNCHMODE_DUAL, CommonSettings.SPU_sync_mode==0);
-			CheckDlgItem(hDlg,IDC_SYNCHMODE_SYNCH,CommonSettings.SPU_sync_mode==1);
-			SoundSettings_updateSynchMode(hDlg);
-
-			//update the synch method
-			CheckDlgItem(hDlg,IDC_SYNCHMETHOD_N, CommonSettings.SPU_sync_method==0);
-			CheckDlgItem(hDlg,IDC_SYNCHMETHOD_Z, CommonSettings.SPU_sync_method==1);
-			CheckDlgItem(hDlg,IDC_SYNCHMETHOD_P, CommonSettings.SPU_sync_method==2);
-
-			//setup interpolation combobox
-			SendDlgItemMessage(hDlg, IDC_SPU_INTERPOLATION_CB, CB_RESETCONTENT, 0, 0);
-			SendDlgItemMessage(hDlg, IDC_SPU_INTERPOLATION_CB, CB_ADDSTRING, 0, (LPARAM)"None (harsh, most accurate to NDS)");
-			SendDlgItemMessage(hDlg, IDC_SPU_INTERPOLATION_CB, CB_ADDSTRING, 0, (LPARAM)"Linear (smooth, most sound detail loss)");
-			SendDlgItemMessage(hDlg, IDC_SPU_INTERPOLATION_CB, CB_ADDSTRING, 0, (LPARAM)"Cosine (balanced, smooth and accurate)");
-			SendDlgItemMessage(hDlg, IDC_SPU_INTERPOLATION_CB, CB_ADDSTRING, 0, (LPARAM)"Catmull-Rom (smooth and bright)");
-			SendDlgItemMessage(hDlg, IDC_SPU_INTERPOLATION_CB, CB_SETCURSEL, (int)CommonSettings.spuInterpolationMode, 0);
-
-			// Setup Sound Buffer Size Edit Text
-			sprintf(tempstr, "%d", sndbuffersize);
-			SetDlgItemText(hDlg, IDC_SOUNDBUFFERET, tempstr);
-
-			// Setup Volume Slider
-			SendDlgItemMessage(hDlg, IDC_SLVOLUME, TBM_SETRANGE, 0, MAKELONG(0, 100));
-
-			// Set Selected Volume
-			SendDlgItemMessage(hDlg, IDC_SLVOLUME, TBM_SETPOS, TRUE, sndvolume);
-			SoundSettings_updateVolumeReadout(hDlg);
-
-			// Set spu advanced
-			CheckDlgItem(hDlg,IDC_SPU_ADVANCED,CommonSettings.spu_advanced);
-
-			timerid = SetTimer(hDlg, 1, 500, NULL);
-			return TRUE;
-		}
-	case WM_HSCROLL:
-		SoundSettings_updateVolumeReadout(hDlg);
-		break;
-
-	case WM_TIMER:
-		{
-			if (timerid == wParam)
-			{
-				int setting;
-				setting = SendDlgItemMessage(hDlg, IDC_SLVOLUME, TBM_GETPOS, 0, 0);
-				SPU_SetVolume(setting);
-				break;
-			}
-			break;
-		}
-	case WM_COMMAND:
-		{
-			switch (LOWORD(wParam))
-			{
-			case IDC_SYNCHMODE_DUAL:
-			case IDC_SYNCHMODE_SYNCH:
-				SoundSettings_updateSynchMode(hDlg);
-				break;
-
-			case IDOK:
-				{
-					char tempstr[MAX_PATH];
-
-					EndDialog(hDlg, TRUE);
-
-					// Write Sound core type
-					sndcoretype = SNDCoreList[SendDlgItemMessage(hDlg, IDC_SOUNDCORECB, CB_GETCURSEL, 0, 0)]->id;
-					sprintf(tempstr, "%d", sndcoretype);
-					WritePrivateProfileString("Sound", "SoundCore2", tempstr, IniName);
-
-					// Write Sound Buffer size
-					int tmp_size_buf = sndbuffersize;
-					GetDlgItemText(hDlg, IDC_SOUNDBUFFERET, tempstr, 6);
-					sscanf(tempstr, "%d", &sndbuffersize);
-					WritePrivateProfileString("Sound", "SoundBufferSize2", tempstr, IniName);
-
-					if( (sndcoretype != SPU_currentCoreNum) || (sndbuffersize != tmp_size_buf) )
-					{
-						Lock lock;
-						SPU_ChangeSoundCore(sndcoretype, sndbuffersize);
-					}
-
-					// Write Volume
-					sndvolume = SendDlgItemMessage(hDlg, IDC_SLVOLUME, TBM_GETPOS, 0, 0);
-					sprintf(tempstr, "%d", sndvolume);
-					WritePrivateProfileString("Sound", "Volume", tempstr, IniName);
-					SPU_SetVolume(sndvolume);
-
-					//save the synch mode
-					if(IsDlgCheckboxChecked(hDlg,IDC_SYNCHMODE_DUAL)) CommonSettings.SPU_sync_mode = 0;
-					if(IsDlgCheckboxChecked(hDlg,IDC_SYNCHMODE_SYNCH)) CommonSettings.SPU_sync_mode = 1;
-					WritePrivateProfileInt("Sound", "SynchMode", CommonSettings.SPU_sync_mode, IniName);
-
-					//save the synch method
-					if(IsDlgCheckboxChecked(hDlg,IDC_SYNCHMETHOD_N)) CommonSettings.SPU_sync_method = 0;
-					if(IsDlgCheckboxChecked(hDlg,IDC_SYNCHMETHOD_Z)) CommonSettings.SPU_sync_method = 1;
-					if(IsDlgCheckboxChecked(hDlg,IDC_SYNCHMETHOD_P)) CommonSettings.SPU_sync_method = 2;
-					WritePrivateProfileInt("Sound", "SynchMethod", CommonSettings.SPU_sync_method, IniName);
-
-					{
-						Lock lock;
-						SPU_SetSynchMode(CommonSettings.SPU_sync_mode, CommonSettings.SPU_sync_method);
-					}
-
-					//write interpolation type
-					CommonSettings.spuInterpolationMode = (SPUInterpolationMode)SendDlgItemMessage(hDlg, IDC_SPU_INTERPOLATION_CB, CB_GETCURSEL, 0, 0);
-					WritePrivateProfileInt("Sound","SPUInterpolation",(int)CommonSettings.spuInterpolationMode, IniName);
-
-					//write spu advanced
-					CommonSettings.spu_advanced = IsDlgCheckboxChecked(hDlg,IDC_SPU_ADVANCED);
-					WritePrivateProfileBool("Sound","SpuAdvanced",CommonSettings.spu_advanced,IniName);
-
-					return TRUE;
-				}
-			case IDCANCEL:
-				{
-					EndDialog(hDlg, FALSE);
-					return TRUE;
-				}
-			default: break;
-			}
-
-			break;
-		}
-	case WM_DESTROY:
-		{
-			if (timerid != 0)
-				KillTimer(hDlg, timerid);
-			break;
-		}
-	}
-
-	return FALSE;
 }
 
 void ResetGame()
@@ -6746,7 +6342,7 @@ void SetStyle(u32 dws)
 	SetWindowLong(MainWindow->getHWnd(), GWL_STYLE, ws);
 
 
-	if ((dws&DWS_FULLSCREEN) && !(dws&DWS_FS_MENU))
+	if ((dws&DWS_FULLSCREEN) ? !(dws&DWS_FS_MENU) : (MainWindowToolbar && MainWindowToolbar->Visible()))
 		SetMenu(MainWindow->getHWnd(), NULL);
 	else
 		SetMenu(MainWindow->getHWnd(), mainMenu);
@@ -6756,6 +6352,15 @@ void SetStyle(u32 dws)
 	if (dws & DWS_ALWAYSONTOP)
 		insertAfter = HWND_TOPMOST;
 	SetWindowPos(MainWindow->getHWnd(), insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+
+	if (MainWindowToolbar)
+		MainWindowToolbar->SetFullscreenHidden((dws & DWS_FULLSCREEN) != 0);
+	if (!(dws & DWS_FULLSCREEN))
+	{
+		ClearStudioHud(MainWindow->getHWnd());
+	}
+	else ShowStudioHud(MainWindow->getHWnd());
+	InvalidateStudioShell();
 
 	gldisplay.setvsync(!!(GetStyle()&DWS_VSYNC));
 	ddraw.vSync = GetStyle()&DWS_VSYNC;

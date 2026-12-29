@@ -26,7 +26,11 @@ class VideoInfo
 public:
 
 	VideoInfo()
-		: buffer(NULL)
+		: studioBar(1)
+		, studioSubLeft(0)
+		, studioTheme(0)
+		, studioChromeDetails(1)
+		, buffer(NULL)
 		, filteredbuffer(NULL)
 	{
 	}
@@ -42,6 +46,11 @@ public:
 	int layout;
 	int layout_old;
 	int	swap;
+	int studioBar;
+	int studioAutoHide, studioDelay, studioBlack, studioGap;
+	int studioSubLeft;
+	int studioTheme;
+	int studioChromeDetails;
 
 	int currentfilter;
 	int prescaleHD;

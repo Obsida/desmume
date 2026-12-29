@@ -2463,9 +2463,121 @@ bool S9xGetState (WORD KeyIdent)
     return ((gks & 0x80) == 0);
 }
 
+#include "StudioGamepad.h"
+#ifdef _MSC_VER
+#pragma comment(lib, "xinput9_1_0.lib")
+#endif
+
+namespace StudioGamepad
+{
+	static volatile LONG connected = -1;
+	static volatile LONG selection = -1;
+	static int port=-1, zone=24;
+	static int bindings[]={0,1,2,3,5,4,7,6,8,9,10,11,16,16};
+	static const WORD buttons[]={XINPUT_GAMEPAD_DPAD_UP,XINPUT_GAMEPAD_DPAD_DOWN,XINPUT_GAMEPAD_DPAD_LEFT,
+		XINPUT_GAMEPAD_DPAD_RIGHT,XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_B,XINPUT_GAMEPAD_X,XINPUT_GAMEPAD_Y,
+		XINPUT_GAMEPAD_LEFT_SHOULDER,XINPUT_GAMEPAD_RIGHT_SHOULDER,XINPUT_GAMEPAD_START,XINPUT_GAMEPAD_BACK,
+		XINPUT_GAMEPAD_LEFT_THUMB,XINPUT_GAMEPAD_RIGHT_THUMB};
+	static bool Held(const XINPUT_GAMEPAD& p,int button)
+	{
+		return button>=0 && button<14 ? (p.wButtons & buttons[button])!=0 :
+			button==14?p.bLeftTrigger>30:button==15?p.bRightTrigger>30:false;
+	}
+	int Pressed(int id)
+	{
+		XINPUT_STATE state={};
+		if(id<0 || id>=4 || XInputGetState(id,&state)!=ERROR_SUCCESS) return -1;
+		for(int i=0;i<16;++i) if(Held(state.Gamepad,i)) return i;
+		return -1;
+	}
+	int Deadzone() { return zone; }
+	int Preferred() { return port; }
+	int Binding(int i)
+	{
+		if(Mode()==Custom) return bindings[i];
+		if(i>=12) return 16;
+		return Mode()!=Labels && i>=4 && i<8 ? i^1 : i;
+	}
+	void Bind(int i,int button)
+	{
+		if(i<0 || i>=14 || button<0 || button>16) return;
+		bindings[i]=button;
+		char key[32]; sprintf_s(key,"StudioButton%d",i);
+		WritePrivateProfileInt("Controls",key,button,IniName);
+	}
+	static unsigned Resolve(const XINPUT_GAMEPAD& pad)
+	{
+		if(Mode()!=Custom) return Map(pad,Mode(),zone);
+		XINPUT_GAMEPAD stick=pad; stick.wButtons=0;
+		unsigned result=Map(stick,Positions,zone);
+		const unsigned masks[]={UP_MASK,DOWN_MASK,LEFT_MASK,RIGHT_MASK,A_MASK,B_MASK,X_MASK,Y_MASK,
+			L_MASK,R_MASK,START_MASK,SELECT_MASK,0,LID_MASK};
+		for(int i=0;i<14;i++) if(Held(pad,bindings[i])) result|=masks[i];
+		return result;
+	}
+	static DWORD lastScan;
+	static bool scanned;
+
+	int Controller() { return InterlockedCompareExchange(&connected, 0, 0); }
+
+	Profile Mode()
+	{
+		const LONG value = InterlockedCompareExchange(&selection, 0, 0);
+		if (value >= Manual && value <= Custom) return static_cast<Profile>(value);
+		// Respect joystick mappings made in the original control dialog by default.
+		const SJoypad& p = Joypad[0];
+		const WORD keys = p.Left | p.Right | p.Up | p.Down | p.Start | p.Select |
+			p.Left_Up | p.Left_Down | p.Right_Up | p.Right_Down | p.A | p.B | p.X | p.Y | p.L | p.R | p.Lid | p.Debug;
+		return (keys & 0x8000) ? Manual : Positions;
+	}
+
+	void Select(Profile profile)
+	{
+		InterlockedExchange(&selection, profile);
+		WritePrivateProfileInt("Controls", "StudioXInput", profile, IniName);
+	}
+
+	void Configure(int id,int percent)
+	{
+		port=id; zone=percent;
+		WritePrivateProfileInt("Controls","StudioPort",port,IniName);
+		WritePrivateProfileInt("Controls","StudioDeadzone",zone,IniName);
+		InterlockedExchange(&connected,-1);
+		scanned=false;
+	}
+	static unsigned Read()
+	{
+		XINPUT_STATE state = {};
+		const int id = Controller();
+		if (id >= 0)
+		{
+			if (XInputGetState(id, &state) == ERROR_SUCCESS)
+				return Resolve(state.Gamepad);
+			InterlockedExchange(&connected, -1);
+			scanned = false;
+		}
+		// Do not query four missing devices on every frame.
+		const DWORD now = GetTickCount();
+		if (scanned && now - lastScan < 1000) return 0;
+		lastScan = now;
+		scanned = true;
+		for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i)
+		{
+			if (port>=0 && (int)i!=port && Mode()!=Manual) continue;
+			if (XInputGetState(i, &state) == ERROR_SUCCESS)
+			{
+				InterlockedExchange(&connected, i);
+				return Resolve(state.Gamepad);
+			}
+		}
+		return 0;
+	}
+}
+
 void S9xWinScanJoypads(const bool willAcceptInput)
 {
 	S9xUpdateJoyState();
+	const unsigned automatic = StudioGamepad::Read();
 
 	if (willAcceptInput)
 	{
@@ -2492,6 +2604,7 @@ void S9xWinScanJoypads(const bool willAcceptInput)
 				PadState |= (!S9xGetState(Joypad[J].B))          ? B_MASK : 0;
 				PadState |= (!S9xGetState(Joypad[J].Lid))        ? LID_MASK : 0;
 				PadState |= (!S9xGetState(Joypad[J].Debug))      ? DEBUG_MASK : 0;
+				if (J == 0) PadState |= automatic;
 				joypads[J] = PadState | 0x80000000;
 			}
 		}
@@ -2682,28 +2795,12 @@ void input_feedback(bool enable)
 			JoystickF[C].pEffect->Stop();
 	}
 	
-	//use xinput if it is available!!
-	//but try lazy initializing xinput so that the dll is not required
+	const int id = StudioGamepad::Controller();
+	if (id >= 0 && StudioGamepad::Mode() != StudioGamepad::Manual)
 	{
-		static DWORD ( WINAPI *_XInputSetState)(DWORD,XINPUT_VIBRATION*) = NULL;
-		static bool xinput_tried = false;
-		if(!xinput_tried)
-		{
-			xinput_tried = true;
-			HMODULE lib = LoadLibrary("xinput1_3.dll");
-			if(lib)
-			{
-				_XInputSetState = (DWORD (WINAPI *)(DWORD,XINPUT_VIBRATION*))GetProcAddress(lib,"XInputSetState");
-			}
-		}
-		if(_XInputSetState)
-		{
-			XINPUT_VIBRATION vib;
-			vib.wLeftMotorSpeed = enable?65535:0;
-			vib.wRightMotorSpeed = enable?65535:0;
-			for(int i=0;i<4;i++)
-				_XInputSetState(0,&vib);
-		}
+		XINPUT_VIBRATION vib = {};
+		vib.wLeftMotorSpeed = vib.wRightMotorSpeed = enable ? 65535 : 0;
+		XInputSetState(id, &vib);
 	}
 }
 
@@ -2713,6 +2810,17 @@ void input_init()
 	InitCustomControls();
 	
 	LoadInputConfig();
+	StudioGamepad::selection = GetPrivateProfileInt("Controls", "StudioXInput", -1, IniName);
+	StudioGamepad::port=GetPrivateProfileInt("Controls","StudioPort",-1,IniName);
+	if(StudioGamepad::port<0 || StudioGamepad::port>3) StudioGamepad::port=-1;
+	StudioGamepad::zone=GetPrivateProfileInt("Controls","StudioDeadzone",24,IniName);
+	if(StudioGamepad::zone<0 || StudioGamepad::zone>50) StudioGamepad::zone=24;
+	for(int i=0;i<14;++i)
+	{
+		char key[32]; sprintf_s(key,"StudioButton%d",i);
+		StudioGamepad::bindings[i]=GetPrivateProfileInt("Controls",key,StudioGamepad::bindings[i],IniName);
+	}
+	StudioGamepad::Read();
 	LoadHotkeyConfig();
 	LoadGuitarConfig();
 	LoadPianoConfig();

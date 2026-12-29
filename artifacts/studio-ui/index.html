@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <script src="themes.js"></script>
+  <title>DeSmuME Studio · Эмулятор Nintendo DS</title>
+  <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="panels.css">
+</head>
+<body>
+  <header class="appbar">
+    <button class="brand plain" data-do="about" aria-label="О DeSmuME Studio">
+      <svg class="logo" viewBox="0 0 34 34" fill="none" aria-hidden="true">
+        <rect x="4" y="2" width="26" height="13" rx="3" stroke="currentColor" stroke-width="2.6"/>
+        <rect x="1" y="18" width="32" height="15" rx="3.5" fill="currentColor"/>
+        <path d="M5 25.5h5m-2.5-2.6V28" stroke="var(--base)" stroke-width="1.8"/>
+        <rect x="12" y="21" width="10" height="9" rx="1" fill="var(--base)"/>
+        <circle cx="26" cy="27" r="1.25" fill="var(--base)"/><circle cx="29" cy="24" r="1.25" fill="var(--base)"/>
+      </svg>
+      <span>DeSmuME <b>Studio</b></span>
+    </button>
+    <div class="vline"></div>
+    <nav id="nav" aria-label="Главное меню"></nav>
+    <div class="grow"></div>
+    <button class="plain" data-do="catalog" id="catalogBtn" aria-label="Компоненты"><i data-i="Component"></i><span>Компоненты</span></button>
+    <div class="vline"></div>
+    <div class="split">
+      <button class="primary" data-do="open" aria-label="Открыть ROM"><i data-i="FolderOpen"></i><span>Открыть ROM</span></button>
+      <button class="primary icon" data-do="menu:recent" aria-label="Недавние ROM" aria-haspopup="true"><i data-i="ChevronDown"></i></button>
+    </div>
+    <button class="icon" data-do="settings" title="Настройки (Ctrl+,)" aria-label="Настройки"><i data-i="Settings"></i></button>
+  </header>
+
+  <main>
+    <div class="workspace">
+      <section class="gamebar" aria-label="Игровая сессия">
+        <button class="cover" data-do="info" aria-label="Сведения о ROM"></button>
+        <div class="gamecopy">
+          <div class="line"><h1 id="game"></h1><span class="tag" title="Интерактивный макет без ядра эмуляции">Демо</span></div>
+          <div class="line sub"><span class="status" id="runState"></span><span class="vline"></span>
+            <span class="line" id="clock"><i data-i="Clock3"></i><time id="elapsed">00:24:18</time></span>
+          </div>
+        </div>
+        <div class="grow"></div>
+        <div class="line actions">
+          <button data-do="shot" aria-label="Снимок" title="Снимок экранов"><i data-i="Camera"></i><span>Снимок</span></button>
+          <button data-do="record" aria-label="Запись" id="record" title="Запись"><i data-i="Video"></i><span>Запись</span></button>
+          <div class="vline"></div>
+          <button data-do="settings:controls" aria-label="Управление" title="Управление"><i data-i="Gamepad2"></i><span>Управление</span></button>
+        </div>
+      </section>
+
+      <div class="stage" id="stage">
+        <div class="lcd primary-lcd" id="primaryLCD"></div>
+        <aside>
+          <section class="session">
+            <div class="line"><i data-i="Timer"></i>Сессия<time id="sessionTime">00:24:18</time></div>
+            <div class="wave" aria-hidden="true"></div>
+          </section>
+          <div class="lcd second-lcd" id="secondaryLCD"></div>
+          <section class="saves" aria-label="Быстрые сохранения">
+            <div class="savehead line">
+              <i data-i="Save"></i><h2>Быстрые сохранения</h2>
+              <button class="plain" data-do="slots">Все слоты<i data-i="ChevronRight"></i></button>
+            </div>
+            <div id="quick"></div>
+          </section>
+        </aside>
+      </div>
+      <div id="scenes" hidden>
+        <div class="screen" id="upper" role="img" aria-label="Верхний экран. Путник в долине Виндвейл">
+          <div class="art landscape"></div>
+          <div id="hearts"></div><div id="coins"></div>
+          <div id="osd"></div>
+        </div>
+        <div class="screen" id="lower" role="group" aria-label="Сенсорный экран. Карта долины">
+          <div id="map" role="button" aria-label="Переместить метку на карте" tabindex="0">
+            <div class="art atlas"></div>
+            <div id="marker"><i></i></div>
+          </div>
+          <div class="compass" aria-hidden="true">N<svg viewBox="0 0 30 30"><path d="M15 1 4 27 15 21 26 27Z" fill="#fff"/><path d="M15 1V21L26 27Z" fill="#ff6554"/></svg></div>
+          <div class="maptools">
+            <button data-do="zoom:1" class="icon" title="Приблизить" aria-label="Приблизить карту"><i data-i="Plus"></i></button>
+            <button data-do="zoom:-1" class="icon" title="Отдалить" aria-label="Отдалить карту"><i data-i="Minus"></i></button>
+          </div>
+        </div>
+        <button class="paused" data-do="pause" id="paused" hidden><i data-i="Play"></i>Продолжить</button>
+      </div>
+      <section id="transport" aria-label="Панель воспроизведения">
+        <button id="pause" class="primary icon" data-do="pause"></button>
+        <button class="plain icon" data-do="step" title="Следующий кадр" aria-label="Следующий кадр"><i data-i="StepForward"></i></button>
+        <button class="plain icon" data-do="reset" title="Перезапустить" aria-label="Перезапустить"><i data-i="RotateCcw"></i></button>
+        <button class="plain" data-do="menu:speed" aria-label="Скорость эмуляции" aria-haspopup="true"><i data-i="FastForward"></i><span id="rate">1×</span><i data-i="ChevronDown"></i></button>
+        <div class="vline"></div>
+        <div class="line volume">
+          <button class="plain icon" data-do="mute" id="mute"></button>
+          <input type="range" id="volume" min="0" max="100" aria-label="Громкость">
+          <output for="volume" id="level"></output>
+        </div>
+        <div class="grow"></div>
+        <button class="plain icon" data-do="swap" title="Поменять экраны местами" aria-label="Поменять экраны местами"><i data-i="ArrowLeftRight"></i></button>
+        <button class="plain" data-do="menu:layout" id="layout" aria-label="Расположение экранов" aria-haspopup="true"></button>
+        <button class="plain icon" id="fullSettings" data-do="settings" title="Настройки" aria-label="Настройки в полном экране"><i data-i="Settings"></i></button>
+        <div class="vline"></div>
+        <button class="plain icon" data-do="full" id="full" aria-label="Полный экран"></button>
+      </section>
+    </div>
+    <section class="empty" hidden>
+      <i data-i="Gamepad2"></i><h1>Откройте игру</h1>
+      <p>Перетащите файл .nds сюда или выберите его на компьютере.<br>В макете используется только имя файла.</p>
+      <div class="line"><button class="primary" data-do="open"><i data-i="FolderOpen"></i>Открыть ROM</button>
+      <button data-do="demo">Вернуть демосцену</button></div>
+    </section>
+  </main>
+
+  <footer class="statusbar">
+    <span class="line fps"><i data-i="Activity"></i><span id="fps"></span></span>
+    <span class="line"><i data-i="Gauge"></i><span id="percent"></span></span>
+    <span class="vline"></span>
+    <span class="line"><i data-i="Cpu"></i><span id="driver"></span></span>
+    <span class="line dim"><i data-i="Monitor"></i>256 × 192</span>
+    <div class="grow"></div>
+    <span class="line dim" id="stylus"><i data-i="Pencil"></i><span id="coords"></span></span>
+    <span class="vline"></span>
+    <button class="plain" data-do="settings:hotkeys"><i data-i="Keyboard"></i>Горячие клавиши</button>
+  </footer>
+
+  <input type="file" id="rom" hidden accept=".nds">
+  <div id="drop" hidden><i data-i="FolderOpen"></i>Отпустите файл .nds</div>
+  <div id="menu" hidden></div>
+  <dialog id="dialog" aria-labelledby="modalName"></dialog>
+  <div id="toast" role="status" hidden></div>
+  <script src="icons.js"></script>
+  <script src="settings.js"></script>
+  <script src="panels.js"></script>
+  <script src="studio.js"></script>
+</body>
+</html>

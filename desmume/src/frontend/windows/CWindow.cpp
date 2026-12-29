@@ -1,4 +1,4 @@
-/*
+﻿/*
 	Copyright (C) 2006 yopyop
 	Copyright (C) 2006-2017 DeSmuME team
 
@@ -26,8 +26,17 @@
 
 #include "resource.h"
 #include "main.h"
+#include "display.h"
 #include "IORegView.h"
 #include "windriver.h"
+#include "StudioLayout.h"
+#include "StudioTheme.h"
+#include "StudioPaint.h"
+#include "StudioMenu.h"
+#include "StudioGamepad.h"
+#include "aviout.h"
+#include "movie.h"
+#include "path.h"
 
 
 extern bool fsWindow;
@@ -332,211 +341,426 @@ void RefreshAllToolWindows()
 }
 
 //-----------------------------------------------------------------------------
-//   The Toolkit - Toolbar API wrapper
+//   The Toolkit - Studio Top Header Toolbar
 //-----------------------------------------------------------------------------
 
-CToolBar::CToolBar(HWND hParent)
-	: hidden(false)
+namespace
 {
-	// Create the toolbar
-	// Note: dropdown buttons look like crap without TBSTYLE_FLAT
-	hWnd = CreateWindowEx(0, TOOLBARCLASSNAME, NULL, 
-		WS_CHILD | WS_VISIBLE | WS_BORDER | TBSTYLE_FLAT | TBSTYLE_TOOLTIPS, 
-		0, 0, 0, 0, hParent, NULL, hAppInst, NULL);
+	const wchar_t kStudioToolbarClass[] = L"DeSmuME.StudioToolbar";
+	enum StudioTbHit { TbHitNone, TbHitOpen, TbHitOpenDrop, TbHitSettings, TbPad, TbShot, TbRecord, TbConfig,
+		TbMenu, TbFile, TbEmulation, TbView, TbTools, TbHelp, TbCount };
+	const wchar_t* const menuTitles[]={L"Файл",L"Эмуляция",L"Вид",L"Инструменты",L"Справка"};
+	void HeaderRects(int width, int height, bool dropdown, RECT (&r)[TbCount])
+	{
+		using namespace StudioLayout;
+		const int pad=width>=800?26:10;
+		int x=width-pad;
+		auto take=[&](int i,int w,int gap){ r[i]=Box(x-w,13,w,36); x-=w+gap; };
+		take(TbHitSettings,36,12);
+		if (dropdown) take(TbHitOpenDrop,30,0);
+		take(TbHitOpen,width>=610?134:40,18);
+		if(width>=500) take(TbPad,width>=920?122:40,20);
+		if (x>=718)
+		{
+			const int widths[]={60,94,52,117,82};
+			int pos=228;
+			for(int i=0;i<5;i++)
+			{
+				r[TbFile+i]=Box(pos,13,widths[i],36);
+				pos+=widths[i]+2;
+			}
+		}
+		else r[TbMenu]=Box(pad,13,36,36);
+		if(height<=62) return;
+		x=(width+WorkspaceWidth(width))/2;
+		const int top=62+(height-62-38)/2;
+		const bool text=width>=780;
+		r[TbConfig]=Box(x-(text?136:38),top,text?136:38,38);
+		if(width>=420)
+		{
+			r[TbRecord]=Box(r[TbConfig].left-(text?121:48),top,text?100:38,38);
+			r[TbShot]=Box(r[TbRecord].left-(text?111:48),top,text?101:38,38);
+		}
+	}
+	void DrawCover(HDC dc,RECT r,const StudioLayout::Palette& p)
+	{
+		using namespace StudioPaint;
+		Card(dc,r,p.raised,p.edge);
+		if (!gameInfo.hasRomBanner()) { Icon(dc,r,0xE7FC,p.accent,24); return; }
+		const RomBanner& banner=gameInfo.getRomBanner();
+		DWORD pixels[32*32];
+		for(int y=0;y<32;y++) for(int x=0;x<32;x++)
+		{
+			int k=(y/8*4+x/8)*64+y%8*8+x%8;
+			int n=(banner.bitmap[k/2]>>((k%2)*4))&15;
+			unsigned c=banner.palette[n];
+			pixels[y*32+x]=n?((c&31)<<19)|((c&992)<<6)|((c&31744)>>7):RGB(GetBValue(p.raised),GetGValue(p.raised),GetRValue(p.raised));
+		}
+		BITMAPINFO bi={};
+		bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+		bi.bmiHeader.biWidth=32; bi.bmiHeader.biHeight=-32;
+		bi.bmiHeader.biBitCount=32; bi.bmiHeader.biPlanes=1;
+		StretchDIBits(dc,r.left+4,r.top+4,Width(r)-8,Height(r)-8,0,0,32,32,pixels,&bi,DIB_RGB_COLORS,SRCCOPY);
+	}
 
-	// Send it a few messages to finish setting it up
-	SendMessage(hWnd, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
-	SendMessage(hWnd, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_DRAWDDARROWS);
+	std::wstring ToWideTitle(const char* s)
+	{
+		if (!s || !s[0]) return L"DeSmuME Studio";
+		int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+		UINT cp = CP_UTF8;
+		if (n <= 0)
+		{
+			cp = CP_ACP;
+			n = MultiByteToWideChar(cp, 0, s, -1, NULL, 0);
+		}
+		if (n <= 0) return L"DeSmuME Studio";
+		std::wstring out(static_cast<size_t>(n), L'\0');
+		MultiByteToWideChar(cp, 0, s, -1, &out[0], n);
+		while (!out.empty() && (out.back() == L'\0' || out.back() == L' ' || out.back() == L'\t'))
+			out.pop_back();
+		return out.empty() ? std::wstring(L"DeSmuME Studio") : out;
+	}
+}
+
+LRESULT CALLBACK CToolBar::StudioToolbarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	if (msg == WM_NCCREATE)
+	{
+		CREATESTRUCTW* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+		reinterpret_cast<CToolBar*>(cs->lpCreateParams)->hWnd = hwnd;
+		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+		return TRUE;
+	}
+	CToolBar* self = reinterpret_cast<CToolBar*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	if (self) return self->HandleMessage(msg, wParam, lParam);
+	return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+CToolBar::CToolBar(HWND parent)
+	: hWnd(NULL)
+	, hParent(parent)
+	, height(62)
+	, hoverItem(TbHitNone)
+	, pressedItem(TbHitNone)
+	, openDropdown(false)
+	, hidden(false)
+	, fullscreenHidden(false)
+	, trackingMouse(false)
+{
+	WNDCLASSEXW wc = {};
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = StudioToolbarProc;
+	wc.hInstance = hAppInst;
+	wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
+	wc.lpszClassName = kStudioToolbarClass;
+	RegisterClassExW(&wc);
+
+	RECT rc = {};
+	GetClientRect(parent, &rc);
+	hWnd = CreateWindowExW(0, kStudioToolbarClass, L"",
+		WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+		0, 0, rc.right - rc.left, height, parent, NULL, hAppInst, this);
+	SetTimer(hWnd,1,400,NULL);
 }
 
 CToolBar::~CToolBar()
 {
-	// Delete all the HBITMAPs we kept stored
-	for (TBitmapList::iterator it = hBitmaps.begin(); 
-		it != hBitmaps.end(); it++)
-	{
-		DeleteObject(it->second.second);
-	}
+	if (hWnd && IsWindow(hWnd))
+		DestroyWindow(hWnd);
+	hWnd = NULL;
 
-	hBitmaps.clear();
 }
 
 void CToolBar::Show(bool bShow)
 {
-	DWORD style = GetWindowLong(hWnd, GWL_STYLE);
-
-	if (bShow)
+	hidden = !bShow;
+	if (hWnd && IsWindow(hWnd))
 	{
-		hidden = false;
-		style |= WS_VISIBLE;
+		ShowWindow(hWnd, (!hidden && !fullscreenHidden) ? SW_SHOW : SW_HIDE);
+		if (!hidden && !fullscreenHidden)
+		{
+			OnSize();
+			InvalidateRect(hWnd, NULL, FALSE);
+		}
 	}
-	else
-	{
-		hidden = true;
-		style &= ~WS_VISIBLE;
-	}
+}
 
-	SetWindowLong(hWnd, GWL_STYLE, style);
+void CToolBar::SetFullscreenHidden(bool bHide)
+{
+	fullscreenHidden = bHide;
+	if (hWnd && IsWindow(hWnd))
+	{
+		ShowWindow(hWnd, (!hidden && !fullscreenHidden) ? SW_SHOW : SW_HIDE);
+		if (!hidden && !fullscreenHidden)
+		{
+			OnSize();
+			InvalidateRect(hWnd, NULL, FALSE);
+		}
+	}
+}
+
+void CToolBar::Refresh()
+{
+	if (height != (romloaded ? 142 : 62))
+	{
+		height = romloaded ? 142 : 62;
+		OnSize();
+		UpdateWndRects(hParent);
+		InvalidateStudioShell();
+		InvalidateRect(hParent,NULL,FALSE);
+	}
+	if (hWnd && IsWindow(hWnd))
+		InvalidateRect(hWnd, NULL, FALSE);
 }
 
 void CToolBar::OnSize()
 {
-	// Not-fully-working wraparound handling code
-	// the toolbar behaves weirdly when it comes to separators
-	// TODO: figure out why.
-	// Note: right now this code is useless, but it may be useful
-	// if we use more toolbars
-#if 0
-	RECT rc;
-	int parentwidth;
-
-	GetClientRect(GetParent(hWnd), &rc);
-	parentwidth = rc.right - rc.left;
-
-	// When there's not enough space to fit all the buttons in one line,
-	// we have to add the 'linebreaks' ourselves
-	int numbtns = SendMessage(hWnd, TB_BUTTONCOUNT, 0, 0);
-	int curwidth = 0;
-
-	for (int i = 0; i < numbtns; i++)
-	{
-		SendMessage(hWnd, TB_GETITEMRECT, i, (LPARAM)&rc);
-		curwidth += (rc.right - rc.left);
-
-		if (i > 1)
-		{
-			TBBUTTON btn;
-			TBBUTTONINFO btninfo;
-			int cmdid;
-
-			SendMessage(hWnd, TB_GETBUTTON, i-1, (LPARAM)&btn);
-			if (btn.idCommand == -1)
-				SendMessage(hWnd, TB_GETBUTTON, i-2, (LPARAM)&btn);
-
-			cmdid = btn.idCommand;
-
-			// Add/remove the TBSTATE_WRAP style if needed
-			btninfo.cbSize = sizeof(TBBUTTONINFO);
-			btninfo.dwMask = TBIF_STATE;
-			SendMessage(hWnd, TB_GETBUTTONINFO, cmdid, (LPARAM)&btninfo);
-
-			btninfo.dwMask = TBIF_STATE;
-			if (curwidth > parentwidth) btninfo.fsState |= TBSTATE_WRAP;
-			else btninfo.fsState &= ~TBSTATE_WRAP;
-			SendMessage(hWnd, TB_SETBUTTONINFO, cmdid, (LPARAM)&btninfo);
-
-			if (curwidth > parentwidth) curwidth = 0;
-		}
-	}
-#endif
-	SetWindowPos(hWnd, NULL, 
-		CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, 
-		SWP_NOZORDER | SWP_NOMOVE);
+	if (!hWnd || !IsWindow(hWnd) || !hParent) return;
+	RECT rc = {};
+	GetClientRect(hParent, &rc);
+	SetWindowPos(hWnd, NULL, 0, 0, rc.right - rc.left, height, SWP_NOZORDER | SWP_NOACTIVATE);
+	InvalidateRect(hWnd, NULL, FALSE);
 }
 
-void CToolBar::AppendButton(int uID, int uBitmapID, DWORD dwState, bool bDropdown)
+void CToolBar::AppendButton(int, int, DWORD, bool bDropdown)
 {
-	HBITMAP hbmp;
-	TBADDBITMAP bmp;
-	TBBUTTON btn;
-
-	// Get the bitmap and replace the key color (magenta) with the right color
-	hbmp = LoadBitmap(hAppInst, MAKEINTRESOURCE(uBitmapID));
-	MakeBitmapPseudoTransparent(hbmp, RGB(255, 0, 255), GetSysColor(COLOR_BTNFACE));
-
-	// Add the bitmap to the toolbar's image list
-	bmp.hInst = NULL;
-	bmp.nID = (UINT_PTR)hbmp;
-
-	int bmpid = SendMessage(hWnd, TB_ADDBITMAP, 1, (LPARAM)&bmp);
-
-	// Save the bitmap (if it gets deleted, the toolbar is too)
-	hBitmaps[uBitmapID] = TBitmapPair(bmpid, hbmp);
-
-	// And finally add the button
-	memset(&btn, 0, sizeof(TBBUTTON));
-	btn.fsStyle = bDropdown ? TBSTYLE_DROPDOWN : TBSTYLE_BUTTON;
-	btn.fsState = dwState;
-	btn.idCommand = uID;
-	btn.iString = -1;
-	btn.iBitmap = bmpid;
-
-	SendMessage(hWnd, TB_ADDBUTTONS, 1, (LPARAM)&btn);
+	if (bDropdown) openDropdown = true;
 }
 
-void CToolBar::AppendSeparator()
+void CToolBar::AppendSeparator() {}
+
+void CToolBar::EnableButton(int, bool)
 {
-	TBBUTTON btn;
-
-	memset(&btn, 0, sizeof(TBBUTTON));
-	btn.fsStyle = TBSTYLE_SEP;
-	btn.idCommand = -1;
-	btn.iString = -1;
-
-	SendMessage(hWnd, TB_ADDBUTTONS, 1, (LPARAM)&btn);
+	Refresh();
 }
 
-void CToolBar::ChangeButtonBitmap(int uID, int uBitmapID)
+void CToolBar::CheckButton(int, bool)
 {
-	int bmpid = 0;
+	Refresh();
+}
 
-	// If we don't already have the bitmap, retrieve it,
-	// adapt it and store it in the list
-	TBitmapList::iterator it = hBitmaps.find(uBitmapID);
-
-	if (it == hBitmaps.end())
-	{
-		HBITMAP hbmp;
-		TBADDBITMAP bmp;
-
-		hbmp = LoadBitmap(hAppInst, MAKEINTRESOURCE(uBitmapID));
-		MakeBitmapPseudoTransparent(hbmp, RGB(255, 0, 255), GetSysColor(COLOR_BTNFACE));
-
-		bmp.hInst = NULL;
-		bmp.nID = (UINT_PTR)hbmp;
-
-		bmpid = SendMessage(hWnd, TB_ADDBITMAP, 1, (LPARAM)&bmp);
-
-		hBitmaps[uBitmapID] = TBitmapPair(bmpid, hbmp);
-	}
-	else
-		bmpid = hBitmaps[uBitmapID].first;
-
-	// Finally change the bitmap
-	SendMessage(hWnd, TB_CHANGEBITMAP, uID, MAKELPARAM(bmpid, 0));
+void CToolBar::ChangeButtonBitmap(int, int)
+{
+	Refresh();
 }
 
 void CToolBar::EnableButtonDropdown(int uID, bool bDropdown)
 {
-	TBBUTTONINFO btninfo;
-
-	memset(&btninfo, 0, sizeof(TBBUTTONINFO));
-	btninfo.cbSize = sizeof(TBBUTTONINFO);
-	btninfo.dwMask = TBIF_STYLE;
-
-	SendMessage(hWnd, TB_GETBUTTONINFO, uID, (LPARAM)&btninfo);
-
-	btninfo.dwMask = TBIF_STYLE;
-	if (bDropdown)
+	if (uID == IDM_OPEN)
 	{
-		btninfo.fsStyle &= ~TBSTYLE_BUTTON;
-		btninfo.fsStyle |= TBSTYLE_DROPDOWN;
+		openDropdown = bDropdown;
+		Refresh();
 	}
-	else
-	{
-		btninfo.fsStyle |= TBSTYLE_BUTTON;
-		btninfo.fsStyle &= ~TBSTYLE_DROPDOWN;
-	}
-
-	SendMessage(hWnd, TB_SETBUTTONINFO, uID, (LPARAM)&btninfo);
 }
+
+void CToolBar::ChangeButtonID(int, int) {}
 
 int CToolBar::GetHeight()
 {
-	if (hidden) return 0;
+	return (hidden || fullscreenHidden) ? 0 : height;
+}
 
-	RECT rc; GetWindowRect(hWnd, &rc);
-	return rc.bottom - rc.top - 1;
+int CToolBar::HitTest(POINT pt) const
+{
+	RECT rc={}, r[TbCount]={};
+	GetClientRect(hWnd,&rc);
+	HeaderRects(rc.right,height,openDropdown,r);
+	for(int i=1;i<TbCount;i++) if(PtInRect(&r[i],pt)) return i;
+	return TbHitNone;
+}
+
+void CToolBar::Paint(HDC dc)
+{
+	using namespace StudioPaint;
+	RECT rc={}, r[TbCount]={};
+	GetClientRect(hWnd,&rc);
+	if (IsRectEmpty(&rc)) return;
+	int w=rc.right;
+	HDC mem=CreateCompatibleDC(dc);
+	HBITMAP bmp=CreateCompatibleBitmap(dc,w,rc.bottom);
+	HGDIOBJ old=SelectObject(mem,bmp);
+	const Palette p=GetPalette(StudioTheme::GetTheme());
+	HeaderRects(w,height,openDropdown,r);
+	Solid(mem,rc,p.bg);
+	Solid(mem,Box(0,0,w,62),p.sidebar);
+	Solid(mem,Box(0,61,w,1),p.edge);
+	int start=w>=800?26:10;
+	if (!IsRectEmpty(&r[TbMenu]))
+	{
+		Icon(mem,r[TbMenu],0xE700,hoverItem==TbMenu?p.accent:p.text);
+		start+=46;
+	}
+	if (w>=300) Logo(mem,start,15,p);
+	if (w>=410) Label(mem,Box(start+42,0,92,62),L"DeSmuME",p.text,18,FW_BOLD);
+	if (w>=610) Label(mem,Box(start+133,0,62,62),L"Studio",p.muted,18);
+	if(!IsRectEmpty(&r[TbFile])) Solid(mem,Box(213,20,1,22),p.edge);
+	for(int i=TbFile;i<=TbHelp;i++)
+	{
+		if(hoverItem==i) Card(mem,r[i],p.raised,p.raised);
+		Label(mem,r[i],menuTitles[i-TbFile],p.text,14,FW_NORMAL,DT_CENTER);
+	}
+	const bool connected=StudioGamepad::Controller()>=0;
+	if (!IsRectEmpty(&r[TbPad]))
+	{
+		RECT a=r[TbPad];
+		if(hoverItem==TbPad) Card(mem,a,p.raised,p.raised);
+		Icon(mem,Box(a.left,a.top,36,36),0xE7FC,connected?p.accent:p.muted,21);
+		if(Width(a)>60)
+			Label(mem,Box(a.left+38,a.top,83,36),connected?L"XInput":L"Геймпад",connected?p.accent:p.muted,14);
+		if(connected) Card(mem,Box(a.right-17,28,7,7),p.accent,p.accent,4);
+	}
+	ButtonFace(mem,r[TbHitSettings],p,L"",0xE713,hoverItem==TbHitSettings);
+	RECT open=r[TbHitOpen];
+	if(openDropdown) open.right=r[TbHitOpenDrop].right;
+	Card(mem,open,hoverItem==TbHitOpen||hoverItem==TbHitOpenDrop?BlendColor(p.accent,p.text,1,5):p.accent,p.accent);
+	Icon(mem,Box(open.left+4,open.top,34,36),0xE8B7,p.accentDark);
+	if(Width(r[TbHitOpen])>60) Label(mem,Box(open.left+38,open.top,96,36),L"Открыть ROM",p.accentDark,13,FW_SEMIBOLD);
+	if(openDropdown)
+	{
+		Solid(mem,Box(r[TbHitOpenDrop].left,22,1,18),BlendColor(p.accent,p.accentDark,1,3));
+		Icon(mem,r[TbHitOpenDrop],0xE70D,p.accentDark,11);
+	}
+	if(romloaded && height>62)
+	{
+		int x=(w-WorkspaceWidth(w))/2;
+		const int end=(IsRectEmpty(&r[TbShot])?r[TbConfig]:r[TbShot]).left-12;
+		if (end-x>220)
+		{
+			DrawCover(mem,Box(x,78,48,48),p);
+			x+=62;
+		}
+		const std::wstring name=ToWideTitle(path.GetRomNameWithoutExtension().c_str());
+		Label(mem,Box(x,74,end-x,29),name.c_str(),p.text,21,FW_SEMIBOLD);
+		const COLORREF state=paused?p.paused:p.accent;
+		Card(mem,Box(x,112,7,7),state,state,4);
+		Label(mem,Box(x+14,102,Min(end-x-14,85),26),paused?L"На паузе":L"Запущено",state,13,FW_SEMIBOLD);
+		if(end-x>=190)
+		{
+			const unsigned t=(unsigned)(currFrameCounter/60);
+			wchar_t clock[32]; swprintf_s(clock,L"%02u:%02u:%02u",t/3600,t/60%60,t%60);
+			Icon(mem,Box(x+98,102,19,26),0xE823,p.muted,14);
+			Label(mem,Box(x+122,102,80,26),clock,p.muted,13);
+		}
+		ButtonFace(mem,r[TbShot],p,L"Снимок",0xE722,hoverItem==TbShot);
+		ButtonFace(mem,r[TbRecord],p,AVI_IsRecording()?L"Стоп":L"Запись",AVI_IsRecording()?0xE71A:0xE714,hoverItem==TbRecord);
+		ButtonFace(mem,r[TbConfig],p,L"Управление",0xE7FC,hoverItem==TbConfig);
+	}
+	BitBlt(dc,0,0,w,rc.bottom,mem,0,0,SRCCOPY);
+	SelectObject(mem,old);
+	DeleteObject(bmp); DeleteDC(mem);
+}
+
+LRESULT CToolBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	switch (msg)
+	{
+	case WM_TIMER:
+	{
+		static int lastId=-2;
+		static unsigned lastTime=~0u;
+		const unsigned time=(unsigned)(currFrameCounter/60);
+		if(lastId!=StudioGamepad::Controller() || lastTime!=time)
+		{
+			lastId=StudioGamepad::Controller(); lastTime=time;
+			Refresh();
+		}
+		return 0;
+	}
+	case WM_ERASEBKGND:
+		return 1;
+	case WM_PAINT:
+	{
+		PAINTSTRUCT ps;
+		HDC dc = BeginPaint(hWnd, &ps);
+		Paint(dc);
+		EndPaint(hWnd, &ps);
+		return 0;
+	}
+	case WM_SETCURSOR:
+		if (LOWORD(lParam) == HTCLIENT && hoverItem != TbHitNone)
+		{
+			SetCursor(LoadCursorW(NULL, MAKEINTRESOURCEW(32649)));
+			return TRUE;
+		}
+		break;
+	case WM_MOUSEMOVE:
+	{
+		if (!trackingMouse)
+		{
+			TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hWnd, 0 };
+			TrackMouseEvent(&tme);
+			trackingMouse = true;
+		}
+		POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+		int hit = HitTest(pt);
+		if (hit != hoverItem)
+		{
+			hoverItem = hit;
+			InvalidateRect(hWnd, NULL, FALSE);
+		}
+		return 0;
+	}
+	case WM_MOUSELEAVE:
+		trackingMouse = false;
+		if (hoverItem != TbHitNone || pressedItem != TbHitNone)
+		{
+			hoverItem = TbHitNone;
+			pressedItem = TbHitNone;
+			InvalidateRect(hWnd, NULL, FALSE);
+		}
+		return 0;
+	case WM_LBUTTONDOWN:
+	{
+		POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+		pressedItem = HitTest(pt);
+		if (pressedItem != TbHitNone)
+		{
+			SetCapture(hWnd);
+			InvalidateRect(hWnd, NULL, FALSE);
+		}
+		return 0;
+	}
+	case WM_LBUTTONUP:
+	{
+		POINT pt={GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+		int act=HitTest(pt);
+		if(act!=pressedItem) act=TbHitNone;
+		pressedItem=TbHitNone;
+		if(GetCapture()==hWnd) ReleaseCapture();
+		InvalidateRect(hWnd,NULL,FALSE);
+		RECT rc={},r[TbCount]={};
+		GetClientRect(hWnd,&rc);
+		HeaderRects(rc.right,height,openDropdown,r);
+		if(act==TbHitOpenDrop)
+		{
+			NMTOOLBAR notify={};
+			notify.hdr.hwndFrom=hWnd; notify.hdr.code=TBN_DROPDOWN;
+			notify.iItem=IDM_OPEN;
+			notify.rcButton=r[TbHitOpen]; notify.rcButton.right=r[TbHitOpenDrop].right;
+			SendMessage(hParent,WM_NOTIFY,0,reinterpret_cast<LPARAM>(&notify));
+		}
+		else if(act>=TbMenu)
+		{
+			POINT pos={r[act].left,r[act].bottom+5};
+			ClientToScreen(hWnd,&pos);
+			ShowStudioMenu(hParent,act-TbFile,pos);
+		}
+		else
+		{
+			const int commands[]={0,IDM_OPEN,0,IDM_STUDIO_SETTINGS,IDM_STUDIO_GAMEPAD,IDM_PRINTSCREEN,IDM_FILE_RECORDAVI,IDM_STUDIO_CONTROLS};
+			if(commands[act]) PostMessage(hParent,WM_COMMAND,commands[act],0);
+		}
+		return 0;
+	}
+	case WM_CAPTURECHANGED:
+		if (pressedItem != TbHitNone)
+		{
+			pressedItem = TbHitNone;
+			InvalidateRect(hWnd, NULL, FALSE);
+		}
+		return 0;
+	}
+	return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
 
@@ -643,7 +867,7 @@ void WINCLASS::setMinSize(int width, int height)
 
 static void MyAdjustWindowRectEx(RECT* rect, HWND hwnd)
 {
-	AdjustWindowRectEx(rect,GetWindowStyle(hwnd),TRUE,GetWindowExStyle(hwnd));
+	AdjustWindowRectEx(rect,GetWindowStyle(hwnd),GetMenu(hwnd)!=NULL,GetWindowExStyle(hwnd));
 	
 	//get height of one menu to subtract off
 	int cymenu = GetSystemMetrics(SM_CYMENU);

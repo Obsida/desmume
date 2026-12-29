@@ -3,6 +3,11 @@
 /desmume/src/frontend/windows/.libs
 /desmume/src/frontend/windows/.obj
 /desmume/src/frontend/windows/__bins
+# Studio publishes portable binaries in GitHub Releases. Only track the homebrew demo.
+/artifacts/releases/
+/artifacts/native/*
+!/artifacts/native/Windvale.nds
+/artifacts/DeSmuME-Studio.html
 /desmume/src/frontend/windows/*.tlog
 /desmume/src/frontend/windows/*.aps
 /desmume/src/frontend/windows/config.mak

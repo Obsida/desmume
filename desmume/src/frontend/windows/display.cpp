@@ -1,4 +1,4 @@
-/*
+﻿/*
 Copyright (C) 2018-2025 DeSmuME team
 
 This file is free software: you can redistribute it and/or modify
@@ -25,6 +25,12 @@ along with the this software.  If not, see <http://www.gnu.org/licenses/>.
 #include "windriver.h"
 #include "winutil.h"
 #include "StudioLayout.h"
+#include "StudioPaint.h"
+#include "movie.h"
+#include "saves.h"
+#include "throttle.h"
+
+extern int sndvolume; // defined in main.cpp, shared with the Studio bottom bar
 
 
 DDRAW ddraw;
@@ -333,9 +339,21 @@ static void OGL_DrawTexture(RECT* srcRects, RECT* dstRects)
 	}
 	glEnd();
 }
+int g_studioHoverBar = 0;
+int g_studioHoverSlot = -1;
+volatile LONG g_studioFsHudVisible = FALSE;
+static volatile LONG g_studioShellDirty = TRUE;
+
+void InvalidateStudioShell()
+{
+	InterlockedExchange(&g_studioShellDirty, TRUE);
+}
+
 static void StudioClientRects(HWND hwnd, RECT& client, RECT& main, RECT& sub)
 {
 	GetClientRect(hwnd, &client);
+	if (MainWindowToolbar)
+		client.top = min(client.bottom, client.top + MainWindowToolbar->GetHeight());
 	main = MainScreenRect;
 	sub = SubScreenRect;
 	ScreenToClient(hwnd, (LPPOINT)&main.left);
@@ -347,41 +365,389 @@ static void StudioClientRects(HWND hwnd, RECT& client, RECT& main, RECT& sub)
 	}
 }
 
-static void OGL_DrawStudio(const RECT& client, const RECT& main, const RECT& sub)
+namespace StudioLayout
 {
-	struct GLPainter
+	int WorkspaceWidth(int width)
 	{
-		void operator()(int left, int top, int right, int bottom, COLORREF color) const
-		{
-			glColor3ub(GetRValue(color), GetGValue(color), GetBValue(color));
-			glBegin(GL_QUADS);
-			glVertex2i(left, top); glVertex2i(right, top);
-			glVertex2i(right, bottom); glVertex2i(left, bottom);
-			glEnd();
-		}
-	} painter;
-	glDisable(GL_TEXTURE_2D);
-	StudioLayout::Draw(painter, client, main, sub, video.layout == 1, !romloaded ? "NO GAME" : ((emu_paused || !execute) ? "PAUSED" : "RUNNING"));
+		int full=width-(width<680?16:48);
+		if(video.layout!=1 || !romloaded || IsRectEmpty(&SubScreenRect)) return Min(1152,full);
+		const int span=Max(MainScreenRect.right,SubScreenRect.right)-Min(MainScreenRect.left,SubScreenRect.left);
+		return Min(full,Max(750,span));
+	}
 }
 
+namespace
+{
+	using namespace StudioPaint;
+	// Each small panel is rasterized once per state change. Both presenters use the same
+	// pixels. Never allocate a texture the size of the monitor or read back game pixels.
+	struct Layer
+	{
+		RECT rect;
+		void* bits;
+		HDC dc;
+		HBITMAP bitmap;
+		HGDIOBJ old;
+		Layer() : rect(),bits(NULL),dc(CreateCompatibleDC(NULL)),bitmap(NULL),old(NULL) {}
+		~Layer() { clear(); DeleteDC(dc); }
+		void clear()
+		{
+			if(bitmap) { SelectObject(dc,old); DeleteObject(bitmap); }
+			bitmap=NULL; bits=NULL;
+			SetRectEmpty(&rect);
+		}
+		bool begin(RECT r,COLORREF bg)
+		{
+			if(!dc || IsRectEmpty(&r)) { clear(); return false; }
+			if(Width(rect)!=Width(r)||Height(rect)!=Height(r))
+			{
+				clear();
+				BITMAPINFO bi={};
+				bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+				bi.bmiHeader.biWidth=Width(r); bi.bmiHeader.biHeight=Height(r);
+				bi.bmiHeader.biPlanes=1; bi.bmiHeader.biBitCount=32;
+				bitmap=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&bits,NULL,0);
+				if(!bitmap) return false;
+				old=SelectObject(dc,bitmap);
+			}
+			rect=r;
+			SetViewportOrgEx(dc,-r.left,-r.top,NULL);
+			Solid(dc,r,bg);
+			return true;
+		}
+		void show(HDC target) const
+		{
+			if(!bitmap) return;
+			if(target)
+				BitBlt(target,rect.left,rect.top,Width(rect),Height(rect),dc,rect.left,rect.top,SRCCOPY);
+			else
+			{
+				glRasterPos2i(rect.left,rect.bottom);
+				glDrawPixels(Width(rect),Height(rect),GL_BGRA,GL_UNSIGNED_BYTE,bits);
+			}
+		}
+	};
+	struct ShellKey
+	{
+		RECT client,main,sub;
+		int theme,layout,details,hover,slot,volume,active,rate,backend,fps,seconds;
+		bool playing,loaded,dock,floating,fast,left,black;
+		savestates_t saved[3];
+	};
+	struct Shell
+	{
+		ShellKey last = {};
+		Layer controls,status,slots,session,empty;
+
+		void transport(const ShellKey& k, const Palette& p)
+		{
+			BarGeometry g;
+			BottomBarGeometry(k.client,g,k.floating);
+			if(k.dock && status.begin(g.status,p.sidebar))
+			{
+				HDC dc=status.dc;
+				RECT s=g.status;
+				Solid(dc,Box(s.left,s.top,Width(s),1),p.edge);
+				wchar_t text[64];
+				swprintf_s(text,L"%d FPS",k.playing?k.fps:0);
+				Icon(dc,Box(18,s.top,22,36),0xE9D9,p.accent,16);
+				Label(dc,Box(46,s.top,66,36),text,p.accent,13,FW_SEMIBOLD);
+				swprintf_s(text,L"%d%%",k.rate);
+				Label(dc,Box(118,s.top,65,36),k.fast?L"Турбо":text,p.muted,13);
+				Label(dc,Box(192,s.top,98,36),k.backend==DISPMETHOD_OPENGL?L"OpenGL":L"DirectDraw",p.muted,13);
+				if(Width(s)>600) Label(dc,Box(300,s.top,120,36),L"256 × 192",p.muted,13);
+				RECT keys=g.item[BarHitKeys];
+				if(!IsRectEmpty(&keys))
+				{
+					Icon(dc,Box(keys.left,keys.top,25,36),0xE765,p.muted,17);
+					keys.left+=33;
+					Label(dc,keys,L"Горячие клавиши",k.hover==BarHitKeys?p.accent:p.muted,13);
+				}
+			}
+			else status.clear();
+			if(!(k.floating||k.dock) || (!k.loaded && !k.floating)) { controls.clear(); return; }
+			if(!controls.begin(g.controls,p.bg)) return;
+			HDC dc=controls.dc;
+			Card(dc,g.controls,p.panel,p.edge,k.floating?16:13);
+			const COLORREF ink=BlendColor(p.text,p.muted,1,3);
+			const int cy=MidY(g.controls);
+			for(int i=BarHitPlay;i<=BarHitFullscreen;i++)
+			{
+				const RECT r=g.item[i];
+				if(IsRectEmpty(&r)) continue;
+				const bool hot=i==k.hover;
+				const COLORREF c=hot?p.accent:ink;
+				if(hot && i!=BarHitVolume) Card(dc,r,p.raised,p.raised);
+				switch(i)
+				{
+					case BarHitPlay:
+						Card(dc,r,hot?BlendColor(p.accent,p.text,1,5):p.accent,p.accent,10);
+						if(k.playing)
+						{
+							Card(dc,Box(r.left+13,cy-8,5,16),p.accentDark,p.accentDark,2);
+							Card(dc,Box(r.left+22,cy-8,5,16),p.accentDark,p.accentDark,2);
+						}
+						else Icon(dc,r,0xE768,p.accentDark,18);
+						break;
+					case BarHitStep: Icon(dc,r,0xE893,c,18); break;
+					case BarHitReset: Icon(dc,r,0xE72C,c,17); break;
+					case BarHitSwap: Icon(dc,r,0xE8AB,c,18); break;
+					case BarHitSettings: Icon(dc,r,0xE713,c,18); break;
+					case BarHitFullscreen: Icon(dc,r,k.floating?0xE73F:0xE740,c,18); break;
+					case BarHitSpeed:
+					{
+						wchar_t speed[32]; swprintf_s(speed,L"%.3g×",k.rate/100.0);
+						if(!g.compact) Icon(dc,Box(r.left+4,r.top,24,40),0xEB9D,c,17);
+						Label(dc,r,k.fast?L"FF":speed,k.fast?p.accent:c,14,FW_SEMIBOLD,DT_CENTER);
+						Icon(dc,Box(r.right-20,r.top,18,40),0xE70D,p.muted,10);
+						break;
+					}
+					case BarHitMute:
+						if(!g.compact) Solid(dc,Box(r.left-10,cy-12,1,24),p.slotBorder);
+						Icon(dc,r,k.volume?0xE995:0xE74F,c,19);
+						break;
+					case BarHitVolume:
+					{
+						const RECT m=g.volMeter;
+						const int x=m.left+Width(m)*k.volume/100;
+						Card(dc,m,p.slotBorder,p.slotBorder,3);
+						Card(dc,Box(m.left,m.top,x-m.left,5),p.accent,p.accent,3);
+						Card(dc,Box(x-7,cy-7,14,14),p.accent,p.accent,7);
+						wchar_t pct[12]; swprintf_s(pct,L"%d%%",k.volume);
+						Label(dc,Box(m.right+12,cy-20,42,40),pct,p.muted,13);
+						break;
+					}
+					case BarHitLayout:
+					{
+						const wchar_t* name=k.layout==0?L"По вертикали":k.layout==2?L"Один":screenSizeRatio==1.0f?L"Рядом":L"Studio";
+						Icon(dc,Box(r.left+4,r.top,25,40),0xE8A1,c,17);
+						if(!g.compact)
+						{
+							Label(dc,Box(r.left+30,r.top,84,40),name,c,13,FW_SEMIBOLD,DT_CENTER);
+							Icon(dc,Box(r.right-19,r.top,16,40),0xE70D,p.muted,10);
+							Solid(dc,Box(r.right+3,cy-12,1,24),p.slotBorder);
+						}
+						break;
+					}
+				}
+			}
+		}
+		void side(const ShellKey& k,const Palette& p)
+		{
+			RECT r=SlotsArea(k.main,k.sub);
+			if(!k.loaded || !k.dock || k.layout!=1 || IsRectEmpty(&k.sub) || !HasSlots(r))
+			{ slots.clear(); session.clear(); return; }
+			RECT top={r.left,k.main.top,r.right,k.sub.top-14};
+			if(Height(top)>=50 && session.begin(top,p.bg))
+			{
+				Card(session.dc,top,p.panel,p.edge,10);
+				wchar_t time[32];
+				swprintf_s(time,L"%02d:%02d:%02d",k.seconds/3600,k.seconds/60%60,k.seconds%60);
+				InflateRect(&top,-14,-8);
+				const int y=top.top;
+				Label(session.dc,Box(top.left,y,70,30),L"Сессия",p.text,14);
+				Label(session.dc,Box(top.right-92,y,92,30),time,p.accent,17,FW_SEMIBOLD,DT_RIGHT);
+				if(Height(top)>51)
+					for(int x=top.left;x<top.right-2;x+=6)
+					{
+						int h=3+int((Height(top)-36)*fabs(sin(x*.07)*cos(x*.021)));
+						Solid(session.dc,Box(x,(top.bottom+y+32-h)/2,3,h),BlendColor(p.panel,p.accent,2,3));
+					}
+			}
+			else session.clear();
+			if(!slots.begin(r,p.bg))return;
+			HDC dc=slots.dc;
+			const bool rows=Height(r)>=170;
+			const bool wide=Width(r)>275;
+			if(wide) Icon(dc,Box(r.left,r.top,20,28),0xE74E,p.muted,16);
+			Label(dc,Box(r.left+(wide?27:0),r.top,Width(r)-(wide?120:90),28),
+				wide?L"Быстрые сохранения":L"Сохранения",p.text,wide?15:13,FW_SEMIBOLD);
+			Label(dc,Box(r.right-92,r.top,92,28),L"Все слоты  ›",k.slot==3?p.text:p.accent,13,FW_SEMIBOLD,DT_RIGHT);
+			for(int i=0;i<3;i++)
+			{
+				RECT slot=Slot(r,i);
+				const bool has=k.saved[i].exists;
+				Card(dc,slot,i==k.slot?p.raised:p.panel,i==k.slot?p.accent:p.edge,9);
+				wchar_t label[32]; swprintf_s(label,L"Слот %02d",i+1);
+				if(!rows)
+				{
+					Label(dc,slot,Width(slot)<64?label+5:label,has?p.accent:p.text,13,FW_SEMIBOLD,DT_CENTER);
+					continue;
+				}
+				int x=slot.left+12;
+				const int y=MidY(slot);
+				if(Width(slot)>195)
+				{
+					int h=Min(50,Height(slot)-12);
+					RECT image=Box(x,y-h/2,h*4/3,h);
+					Card(dc,image,has?p.selected:p.raised,has?p.slotBorder:p.edge,6);
+					Icon(dc,image,has?0xE74E:0xE710,has?p.accent:p.muted,15);
+					x=image.right+13;
+				}
+				Label(dc,Box(x,y-19,slot.right-x-35,20),label,p.text,14,FW_SEMIBOLD);
+				wchar_t date[48]={};
+				if(has) MultiByteToWideChar(CP_ACP,0,k.saved[i].date,-1,date,48);
+				Label(dc,Box(x,y+1,slot.right-x-35,19),has?date:L"Пусто",p.muted,12);
+				Icon(dc,Box(slot.right-36,y-14,28,28),has?0xE8DA:0xE74E,i==k.slot?p.accent:p.muted,16);
+			}
+		}
+		void welcome(const ShellKey& k,const Palette& p)
+		{
+			if(k.loaded){ empty.clear(); return; }
+			RECT area=Box(k.client.left,MidY(k.client)-108,Width(k.client),216);
+			if(!empty.begin(area,p.bg)) return;
+			Icon(empty.dc,Box(area.left,area.top,Width(area),70),0xE7FC,p.accent,56);
+			Label(empty.dc,Box(area.left,area.top+74,Width(area),38),L"Откройте игру",p.text,24,FW_SEMIBOLD,DT_CENTER);
+			Label(empty.dc,Box(area.left,area.top+114,Width(area),32),L"Перетащите файл .nds сюда или выберите его на компьютере",p.muted,14,FW_NORMAL,DT_CENTER);
+			ButtonFace(empty.dc,EmptyAction(k.client,false),p,L"Открыть ROM",0xE8B7,k.hover==BarHitOpen,true);
+			ButtonFace(empty.dc,EmptyAction(k.client,true),p,L"Демосцена",0xE768,k.hover==BarHitDemo);
+		}
+		bool prepare(HWND hwnd,RECT client,RECT main,RECT sub,bool force)
+		{
+			ShellKey k={};
+			k.client=client; k.main=main; k.sub=sub; k.theme=video.studioTheme;
+			k.layout=video.layout; k.details=video.studioChromeDetails;
+			k.hover=g_studioHoverBar; k.slot=g_studioHoverSlot;
+			k.volume=sndvolume; k.active=lastSaveState;
+			k.loaded=romloaded!=0; k.playing=k.loaded&&execute&&!emu_paused;
+			k.rate=StudioSpeedPercent(); k.fast=FastForward!=0;
+			const bool windowed=BottomBarActive(hwnd);
+			k.black=!windowed && video.studioBlack;
+			k.dock=video.studioBar && windowed;
+			k.floating=false; // Fullscreen controls are composited by the window manager.
+			k.left=video.studioSubLeft!=0; k.backend=displayMethod;
+			k.fps=k.dock ? Hud.fps : 0;
+			if(k.sub.top-k.main.top>55) k.seconds=(int)(currFrameCounter/60);
+			memcpy(k.saved,savestates+1,sizeof(k.saved));
+			if(!force&&!memcmp(&k,&last,sizeof(k)))return false;
+			last=k;
+			Palette p=GetPalette(k.theme);
+			if(k.black) p.bg=0;
+			transport(k,p); side(k,p); welcome(k,p);
+			GdiFlush();
+			return true;
+		}
+		void draw(HDC target)
+		{
+			const Palette p=GetPalette(last.theme);
+			if(target)
+			{
+				SaveDC(target);
+				if(last.loaded)
+				{
+					const RECT lcds[]={last.main,last.sub};
+					for(int i=0;i<2;i++) if(!IsRectEmpty(&lcds[i]))
+						ExcludeClipRect(target,lcds[i].left,lcds[i].top,lcds[i].right,lcds[i].bottom);
+				}
+				// Clear only uncovered background. Never briefly erase a cached panel.
+				const Layer* panels[]={&empty,&session,&slots,&controls,&status};
+				for(const Layer* panel : panels)
+				{
+					const RECT& r=panel->rect;
+					if(panel->bitmap) ExcludeClipRect(target,r.left,r.top,r.right,r.bottom);
+				}
+				Solid(target,last.client,last.black?0:p.bg);
+				RestoreDC(target,-1);
+			}
+			empty.show(target); session.show(target); slots.show(target);
+			if(last.dock) controls.show(target);
+			if(last.dock) status.show(target);
+		}
+	};
+	Shell& DisplayShell() { static Shell shell; return shell; }
+}
+static void OGL_DrawStudio(HWND hwnd,const RECT& client,const RECT& main,const RECT& sub)
+{
+	glDisable(GL_TEXTURE_2D);
+	Shell& s=DisplayShell();
+	s.prepare(hwnd,client,main,sub,InterlockedExchange(&g_studioShellDirty, FALSE) != 0);
+	s.draw(NULL);
+}
+void PaintStudioShellGdi(HWND hwnd,HDC dc)
+{
+	RECT client,main,sub;
+	StudioClientRects(hwnd,client,main,sub);
+	if(IsRectEmpty(&client)) return;
+	// WM_PAINT runs on the UI thread, never borrow the presenter's bitmap cache.
+	Shell shell;
+	shell.prepare(hwnd,client,main,sub,true);
+	shell.draw(dc);
+}
 static void DD_DrawStudio(HWND hwnd)
 {
-	HDC dc = GetDC(hwnd);
-	if (!dc) return;
-	RECT client, main, sub;
-	StudioClientRects(hwnd, client, main, sub);
-	struct GdiPainter
+	RECT client,main,sub;
+	StudioClientRects(hwnd,client,main,sub);
+	Shell& s=DisplayShell();
+	if(!s.prepare(hwnd,client,main,sub,InterlockedExchange(&g_studioShellDirty, FALSE) != 0)) return;
+	HDC dc=GetDC(hwnd);
+	if(!dc)return;
+	s.draw(dc);
+	ReleaseDC(hwnd,dc);
+}
+// A click-through layered window lets DWM composite the same antialiased HUD
+// over both presenters, without exposing intermediate DirectDraw blits.
+void PresentStudioHud(HWND owner, BYTE opacity)
+{
+	static HWND overlay=NULL;
+	static Layer layer;
+	static ShellKey previous={};
+	static POINT position={};
+	static BYTE alpha=0;
+	if (!opacity || IsIconic(owner))
 	{
-		HDC dc;
-		void operator()(int left, int top, int right, int bottom, COLORREF color) const
+		if(alpha && IsWindow(overlay)) ShowWindow(overlay,SW_HIDE);
+		alpha=0;
+		return;
+	}
+	if(!IsWindow(overlay))
+	{
+		overlay=CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
+			L"STATIC",L"",WS_POPUP,0,0,0,0,owner,NULL,GetModuleHandle(NULL),NULL);
+		if(!overlay) return;
+	}
+	ShellKey k={};
+	GetClientRect(owner,&k.client);
+	k.floating=true; k.loaded=romloaded; k.playing=romloaded && execute && !emu_paused;
+	k.theme=video.studioTheme; k.layout=video.layout; k.hover=g_studioHoverBar;
+	k.volume=sndvolume; k.rate=StudioSpeedPercent(); k.fast=FastForward!=0;
+	k.details=screenSizeRatio==1.0f;
+	BarGeometry geo;
+	BottomBarGeometry(k.client,geo,true);
+	RECT r=geo.controls;
+	POINT dest={r.left,r.top};
+	ClientToScreen(owner,&dest);
+	const bool redraw=!layer.bitmap || memcmp(&previous,&k,sizeof(k))!=0;
+	if(!redraw && opacity==alpha && dest.x==position.x && dest.y==position.y) return;
+	SIZE sz={Width(r),Height(r)};
+	if(redraw)
+	{
+		const Palette p=GetPalette(k.theme);
+		Shell shell;
+		shell.transport(k,p);
+		if(!shell.controls.bitmap || !layer.begin(Box(0,0,sz.cx,sz.cy),p.panel)) return;
+		BitBlt(layer.dc,0,0,sz.cx,sz.cy,shell.controls.dc,r.left,r.top,SRCCOPY);
+		GdiFlush();
+		// DWM expects premultiplied alpha. Use the same corner coverage as the docked bar.
+		DWORD* px=(DWORD*)layer.bits;
+		const int diameter=Min(32,Min(sz.cx,sz.cy));
+		for(int y=0;y<sz.cy;++y)
+		for(int x=0;x<sz.cx;++x)
 		{
-			RECT r = { left, top, right, bottom };
-			SetDCBrushColor(dc, color);
-			FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+			DWORD& c=px[y*sz.cx+x];
+			int dx=Min(x,sz.cx-1-x),dy=Min(y,sz.cy-1-y);
+			if(dx*2<diameter && dy*2<diameter)
+				c=CornerPixel(dx,dy,diameter,p.panel,p.edge);
+			else c|=0xFF000000;
 		}
-	} painter = { dc };
-	StudioLayout::Draw(painter, client, main, sub, video.layout == 1, !romloaded ? "NO GAME" : ((emu_paused || !execute) ? "PAUSED" : "RUNNING"));
-	ReleaseDC(hwnd, dc);
+		previous=k;
+	}
+	POINT src={0,0};
+	BLENDFUNCTION blend={AC_SRC_OVER,0,opacity,AC_SRC_ALPHA};
+	if(UpdateLayeredWindow(overlay,NULL,&dest,&sz,layer.dc,&src,0,&blend,ULW_ALPHA))
+	{
+		if(!alpha) ShowWindow(overlay,SW_SHOWNOACTIVATE);
+		position=dest; alpha=opacity;
+	}
 }
 
 static void OGL_DoDisplay(NDSColorFormat colorFormat, int videoWidth, int videoHeight, bool useSecondaryVideoBuffer, u8 bufferIndex, void* srcFramebuffer, u32* srcHUD)
@@ -404,12 +770,14 @@ static void OGL_DoDisplay(NDSColorFormat colorFormat, int videoWidth, int videoH
 	glLoadIdentity();
 
 	//clear entire area, for cases where the screen is maximized
-	glClearColor(22.0f / 255.0f, 25.0f / 255.0f, 28.0f / 255.0f, 1.0f);
+	StudioLayout::Palette clearPal = StudioLayout::GetPalette(video.studioTheme);
+	if(video.studioBlack && !StudioLayout::BottomBarActive(hwnd)) clearPal.bg=0;
+	glClearColor(GetRValue(clearPal.bg) / 255.0f, GetGValue(clearPal.bg) / 255.0f, GetBValue(clearPal.bg) / 255.0f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
 
 	RECT studioClient, studioMain, studioSub;
 	StudioClientRects(hwnd, studioClient, studioMain, studioSub);
-	OGL_DrawStudio(studioClient, studioMain, studioSub);
+	OGL_DrawStudio(hwnd, studioClient, studioMain, studioSub);
 	glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 
 	// get dest and src rects
@@ -471,8 +839,8 @@ static void OGL_DoDisplay(NDSColorFormat colorFormat, int videoWidth, int videoH
 		WinGPUEvent->VideoFetchUnlock();
 	}
 
-	// draw DS display
-	OGL_DrawTexture(srcRects, dr);
+	// draw DS display (skip when no game is loaded so the shell background stays visible)
+	if (romloaded) OGL_DrawTexture(srcRects, dr);
 
 	// draw HUD
 	if (srcHUD != NULL)
@@ -486,6 +854,7 @@ static void OGL_DoDisplay(NDSColorFormat colorFormat, int videoWidth, int videoH
 		OGL_DrawTexture(srcRects, dr);
 		glDisable(GL_BLEND);
 	}
+
 
 	gldisplay.showPage();
 
@@ -552,9 +921,12 @@ static void DD_DoDisplay(u32* srcFramebuffer, int videoWidth, int videoHeight)
 		if (osd) osd->swapScreens = isMainGPUFirst;
 	}
 
-	if (ddraw.OK()) DD_DrawStudio(MainWindow->getHWnd());
+	HWND hwnd = MainWindow->getHWnd();
+	if (!ddraw.OK()) return;
+	DD_DrawStudio(hwnd);
 
-	for (int i = 0; i < 2; i++)
+
+	for (int i = 0; i < 2 && romloaded; i++)
 	{
 		if (i && video.layout == 2)
 			break;
@@ -562,27 +934,13 @@ static void DD_DoDisplay(u32* srcFramebuffer, int videoWidth, int videoHeight)
 		if (!ddraw.blt(dstRects[i], srcRects[i])) return;
 	}
 
-	if (video.layout == 1) return;
-	if (video.layout == 2) return;
-
-	// Gap
-	if (video.screengap > 0)
+	if (video.layout == 0 && video.screengap > 0)
 	{
-		//u32 color = gapColors[win_fw_config.fav_colour];
-		//u32 color_rev = (((color & 0xFF) << 16) | (color & 0xFF00) | ((color & 0xFF0000) >> 16));
-		u32 color_rev = (u32)ScreenGapColor;
-
-		HDC dc;
-		HBRUSH brush;
-
-		dc = GetDC(MainWindow->getHWnd());
-		brush = CreateSolidBrush(color_rev);
-
-		FillRect(dc, &GapRect, brush);
-
-		DeleteObject((HGDIOBJ)brush);
-		ReleaseDC(MainWindow->getHWnd(), dc);
+		HDC dc=GetDC(hwnd);
+		Solid(dc, GapRect, (COLORREF)ScreenGapColor);
+		ReleaseDC(hwnd,dc);
 	}
+
 }
 
 void displayThread(void *arg)
@@ -852,51 +1210,114 @@ void UpdateWndRects(HWND hwnd, RECT* newClientRect)
 	else
 		GetClientRect(hwnd, &rc);
 
-	if (maximized)
+	if (maximized && !(video.layout==1 && video.studioBar && !PadToInteger))
 		rc = FullScreenRect;
+
+	// Reserve the Studio bottom control strip; real fullscreen keeps the original layout.
+	if (video.studioBar && StudioLayout::BottomBarActive(hwnd))
+		rc.bottom = max(rc.top, rc.bottom - StudioLayout::BottomBarHeight());
 
 	tbheight = MainWindowToolbar->GetHeight();
 
 	if (video.layout == 1) //horizontal
 	{
-		rc = CalculateDisplayLayoutWrapper(rc, (int)((float)GPU_FRAMEBUFFER_NATIVE_WIDTH * 2 / screenSizeRatio), GPU_FRAMEBUFFER_NATIVE_HEIGHT, tbheight, maximized);
+		if (video.studioBar && !PadToInteger && (rc.right - rc.left) >= 620 && ((rc.bottom - rc.top) - tbheight) >= 320)
+		{
+			const int padX = StudioLayout::BottomBarActive(hwnd)?24:0;
+			const int padTop = 0;
+			const int padBottom = StudioLayout::BottomBarActive(hwnd)?16:0;
+			const int colGap = video.studioGap;
+			const int innerW = max(200, (int)(rc.right - rc.left) - padX * 2);
+			const int workW = max(180, innerW - colGap);
+			const int workH = max(150, ((int)(rc.bottom - rc.top) - tbheight) - padTop - padBottom);
+			const float ratioClamped = max(0.5f, min(1.5f, screenSizeRatio));
+			const float subRatio = 2.0f - ratioClamped;
+			const float maxRatio = max(ratioClamped, subRatio);
 
-		wndWidth = (rc.bottom - rc.top) - tbheight;
-		wndHeight = (rc.right - rc.left);
+			int mainW, subW, mainH, subH;
+			if (ForceRatio)
+			{
+				mainW = (int)std::floor(min((float)workW * (ratioClamped / 2.0f), (float)workH * (4.0f / 3.0f) * (ratioClamped / maxRatio)));
+				subW = (int)std::floor((float)mainW * (subRatio / ratioClamped));
+				mainH = (int)std::floor((float)mainW * 0.75f);
+				subH = (int)std::floor((float)subW * 0.75f);
+			}
+			else
+			{
+				mainW = (int)std::floor((float)workW * (ratioClamped / 2.0f));
+				subW = workW - mainW;
+				mainH = workH;
+				subH = workH;
+			}
 
-		ratio = ((float)wndHeight / (float)512);
-		oneScreenHeight    = (int)( ((float)GPU_FRAMEBUFFER_NATIVE_WIDTH  * ratio) + 0.5f );
-		int oneScreenWidth = (int)( ((float)GPU_FRAMEBUFFER_NATIVE_HEIGHT * ratio) + 0.5f );
-		int vResizedScrOffset = 0;
+			const int totalW = mainW + colGap + subW;
+			const int startX = rc.left + padX + (innerW - totalW) / 2;
+			const int blockH = max(mainH, subH);
+			const int baseTop = rc.top + padTop + (workH - blockH) / 2;
+			const int mainY = baseTop + (blockH - mainH) / 2;
+			const int subY = (video.studioChromeDetails && vCenterResizedScr && ForceRatio) ? (baseTop + (blockH - subH) / 2) : baseTop;
+			const int mainX = video.studioSubLeft ? (startX + subW + colGap) : startX;
+			const int subX = video.studioSubLeft ? startX : (startX + mainW + colGap);
 
-		// Main screen
-		ptClient.x = rc.left;
-		ptClient.y = rc.top;
-		ClientToScreen(hwnd, &ptClient);
-		MainScreenRect.left = ptClient.x;
-		MainScreenRect.top = ptClient.y;
-		ptClient.x = (rc.left + std::floor(oneScreenHeight * screenSizeRatio));
-		ptClient.y = (rc.top + wndWidth);
-		ClientToScreen(hwnd, &ptClient);
-		MainScreenRect.right = ptClient.x;
-		MainScreenRect.bottom = ptClient.y;
+			ptClient.x = mainX; ptClient.y = mainY;
+			ClientToScreen(hwnd, &ptClient);
+			MainScreenRect.left = ptClient.x; MainScreenRect.top = ptClient.y;
+			ptClient.x = mainX + mainW; ptClient.y = mainY + mainH;
+			ClientToScreen(hwnd, &ptClient);
+			MainScreenRect.right = ptClient.x; MainScreenRect.bottom = ptClient.y;
 
-		// Sub screen
-		ptClient.x = (rc.left + oneScreenHeight * screenSizeRatio);
-		if (vCenterResizedScr && ForceRatio)
-			vResizedScrOffset = (wndWidth - oneScreenWidth * (2 - screenSizeRatio)) / 2;
-		ptClient.y = rc.top + vResizedScrOffset;
-		ClientToScreen(hwnd, &ptClient);
-		SubScreenRect.left = ptClient.x;
-		SubScreenRect.top = ptClient.y;
-		ptClient.x = (rc.left + oneScreenHeight * 2);
-		if (ForceRatio)
-			ptClient.y = (rc.top + vResizedScrOffset + oneScreenWidth * (2 - screenSizeRatio));
+			ptClient.x = subX; ptClient.y = subY;
+			ClientToScreen(hwnd, &ptClient);
+			SubScreenRect.left = ptClient.x; SubScreenRect.top = ptClient.y;
+			ptClient.x = subX + subW; ptClient.y = subY + subH;
+			ClientToScreen(hwnd, &ptClient);
+			SubScreenRect.right = ptClient.x; SubScreenRect.bottom = ptClient.y;
+		}
 		else
+		{
+			rc = CalculateDisplayLayoutWrapper(rc, (int)((float)GPU_FRAMEBUFFER_NATIVE_WIDTH * 2 / screenSizeRatio), GPU_FRAMEBUFFER_NATIVE_HEIGHT, tbheight, maximized);
+
+			wndWidth = (rc.bottom - rc.top) - tbheight;
+			wndHeight = (rc.right - rc.left);
+
+			ratio = ((float)wndHeight / (float)512);
+			oneScreenHeight    = (int)( ((float)GPU_FRAMEBUFFER_NATIVE_WIDTH  * ratio) + 0.5f );
+			int oneScreenWidth = (int)( ((float)GPU_FRAMEBUFFER_NATIVE_HEIGHT * ratio) + 0.5f );
+			int vResizedScrOffset = 0;
+			const int mainW = (int)std::floor(oneScreenHeight * screenSizeRatio);
+			const int subW = oneScreenHeight * 2 - mainW;
+			const int mainX = video.studioSubLeft ? (rc.left + subW) : rc.left;
+			const int subX = video.studioSubLeft ? rc.left : (rc.left + mainW);
+
+			// Main screen
+			ptClient.x = mainX;
+			ptClient.y = rc.top;
+			ClientToScreen(hwnd, &ptClient);
+			MainScreenRect.left = ptClient.x;
+			MainScreenRect.top = ptClient.y;
+			ptClient.x = mainX + mainW;
 			ptClient.y = (rc.top + wndWidth);
-		ClientToScreen(hwnd, &ptClient);
-		SubScreenRect.right = ptClient.x;
-		SubScreenRect.bottom = ptClient.y;
+			ClientToScreen(hwnd, &ptClient);
+			MainScreenRect.right = ptClient.x;
+			MainScreenRect.bottom = ptClient.y;
+
+			// Sub screen
+			ptClient.x = subX;
+			if (vCenterResizedScr && ForceRatio)
+				vResizedScrOffset = (wndWidth - oneScreenWidth * (2 - screenSizeRatio)) / 2;
+			ptClient.y = rc.top + vResizedScrOffset;
+			ClientToScreen(hwnd, &ptClient);
+			SubScreenRect.left = ptClient.x;
+			SubScreenRect.top = ptClient.y;
+			ptClient.x = subX + subW;
+			if (ForceRatio)
+				ptClient.y = (rc.top + vResizedScrOffset + oneScreenWidth * (2 - screenSizeRatio));
+			else
+				ptClient.y = (rc.top + wndWidth);
+			ClientToScreen(hwnd, &ptClient);
+			SubScreenRect.right = ptClient.x;
+			SubScreenRect.bottom = ptClient.y;
+		}
 	}
 	else
 		if (video.layout == 2) //one screen

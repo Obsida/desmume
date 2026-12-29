@@ -155,4 +155,11 @@ void UpdateWndRects(HWND hwnd, RECT* newClientRect = NULL);
 void TwiddleLayer(UINT ctlid, int core, int layer);
 void SetLayerMasks(int mainEngineMask, int subEngineMask);
 
+extern int g_studioHoverBar;
+extern int g_studioHoverSlot;
+extern volatile LONG g_studioFsHudVisible;
+void InvalidateStudioShell();
+void PresentStudioHud(HWND owner, BYTE opacity);
+void PaintStudioShellGdi(HWND hwnd, HDC dc);
+
 #endif

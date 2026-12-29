@@ -1,0 +1,25 @@
+/* Match the editor's popup controls to Studio, including the open picker. */
+#content .row .control.folder {gap:6px;max-width:62%}
+.control.folder input {min-width:0;width:256px}
+.control.folder .icon {color:var(--muted)}
+#content .folder button:hover {color:var(--accent)}
+#content .keycap {font:500 13px "Segoe UI",sans-serif;min-height:32px;min-width:64px}
+#content .keycap.waiting {color:var(--accent);border-color:var(--accent);background:var(--tint)}
+#content .file {text-overflow:ellipsis;white-space:nowrap;justify-content:start}
+#content .row small {max-width:365px}
+#content select {width:238px}
+@supports (appearance:base-select) {
+ #content select,#content select::picker(select) {appearance:base-select}
+ #content select {display:flex;align-items:center;padding:7px 12px;gap:6px;font-size:13px}
+ #content select::picker-icon {color:var(--muted)}
+ #content select:hover {border-color:var(--muted)}
+ #content select::picker(select) {
+   color:var(--text);background:var(--panel);border:1px solid var(--edge);
+   border-radius:11px;box-shadow:0 12px 30px #0007;padding:6px;
+   margin-block:4px;max-height:300px;min-width:230px
+ }
+ #content option {padding:8px 11px;border-radius:6px;font-size:13px;gap:8px}
+ #content option:checked {background:var(--tint);color:var(--accent)}
+ #content option:hover,#content option:focus {background:var(--hover);outline:none}
+ #content option::checkmark {color:var(--accent)}
+}

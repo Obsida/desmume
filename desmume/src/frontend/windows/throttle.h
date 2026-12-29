@@ -20,6 +20,8 @@
 
 extern int FastForward;
 extern bool FrameLimit;
+int StudioSpeedPercent();
+void SetStudioSpeed(int index);
 void IncreaseSpeed();
 void DecreaseSpeed();
 
